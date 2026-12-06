@@ -1,369 +1,331 @@
-//! Sterowanie kompozytorem z powłoki (lokalny gniazdo Unix).
+//! Compatibility control socket `$XDG_RUNTIME_DIR/luna-control`.
 //!
-//! Protokoły Wayland nie mają żądania „przenieś to okno na przestrzeń”, więc powłoka
-//! wysyła krótkie polecenie tekstowe do `$XDG_RUNTIME_DIR/luna-control`. Gniazdo jest
-//! odpytywane w głównej pętli razem z wejściem — bez dodatkowych wątków i bez
-//! blokowania na kliencie (timeout odczytu).
+//! Luna Settings and `luna-shell` talk to the compositor with short text lines.
+//! The new Selene keeps that protocol so workspaces, live renames, input repeat
+//! and output layout changes work without restarting the session.
+//!
+//! Zgodnościowe gniazdo sterowania `luna-control`. Ustawienia i pasek wysyłają
+//! krótkie linie tekstu; nowy Selene obsługuje ten protokół, żeby przestrzenie,
+//! zmiany nazw, powtarzanie klawiszy i układ wyjść działały bez restartu sesji.
 
-use std::io::Read;
-use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::net::UnixListener;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::{
+    fs::Permissions,
+    io::{self, Read},
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
+    path::PathBuf,
+    time::Duration,
+};
 
-use wayland_server::Resource;
+use smithay::{
+    reexports::calloop::{generic::Generic, Interest, LoopHandle, Mode, PostAction},
+    utils::SERIAL_COUNTER,
+};
+use tracing::{info, warn};
 
-use crate::state::State;
-use crate::sync::LockExt;
+use crate::{
+    state::{Backend, PreviewJob, SeleneState},
+    wm::{
+        window_manager::{active_output, focus_window},
+        workspace,
+    },
+};
 
-pub struct Control {
-    listener: UnixListener,
+/// Binds the socket and registers its listener with calloop.
+///
+/// Wiąże gniazdo i rejestruje nasłuch w calloop.
+pub fn start<BackendData: Backend + 'static>(
+    handle: &LoopHandle<'static, SeleneState<BackendData>>,
+) -> Option<PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
+    let path = std::env::var_os("SELENE_CONTROL_SOCKET")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(runtime).join("luna-control"));
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).ok()?;
+    listener.set_nonblocking(true).ok()?;
+    let _ = std::fs::set_permissions(&path, Permissions::from_mode(0o600));
+    info!(path = %path.display(), "gniazdo sterowania luna-control gotowe");
+
+    handle
+        .insert_source(
+            Generic::new(listener, Interest::READ, Mode::Level),
+            |_, listener, state| {
+                loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => handle_client(state, stream),
+                        Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(err) => {
+                            warn!(?err, "luna-control: błąd accept()");
+                            break;
+                        }
+                    }
+                }
+                Ok(PostAction::Continue)
+            },
+        )
+        .ok()?;
+
+    Some(path)
 }
 
-impl Control {
-    /// Tworzy gniazdo `luna-control` (usuwa pozostałość po poprzedniej sesji).
-    pub fn spawn() -> Option<Self> {
-        let rt = std::env::var_os("XDG_RUNTIME_DIR")?;
-        let path = PathBuf::from(rt).join("luna-control");
-        let _ = std::fs::remove_file(&path);
-        let listener = UnixListener::bind(&path).ok()?;
-        listener.set_nonblocking(true).ok()?;
-        Some(Self { listener })
-    }
-
-    pub fn fd(&self) -> RawFd {
-        self.listener.as_raw_fd()
-    }
-
-    /// Przyjmuje i wykonuje wszystkie oczekujące polecenia.
-    pub fn accept(&self, state: &mut State) {
-        while let Ok((mut stream, _)) = self.listener.accept() {
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
-            let mut buf = [0u8; 1024];
-            if let Ok(n) = stream.read(&mut buf) {
-                let text = String::from_utf8_lossy(&buf[..n]);
-                for line in text.lines() {
-                    handle(state, line.trim());
+fn handle_client<BackendData: Backend>(
+    state: &mut SeleneState<BackendData>,
+    mut stream: UnixStream,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut buffer = [0u8; 4096];
+    let mut text = String::new();
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                text.push_str(&String::from_utf8_lossy(&buffer[..read]));
+                if text.contains('\n') {
+                    break;
                 }
             }
+            Err(ref err)
+                if err.kind() == io::ErrorKind::WouldBlock
+                    || err.kind() == io::ErrorKind::TimedOut =>
+            {
+                break;
+            }
+            Err(_) => break,
         }
+    }
+
+    for line in text.lines() {
+        handle_line(state, line.trim());
     }
 }
 
-fn handle(state: &mut State, line: &str) {
+fn handle_line<BackendData: Backend>(state: &mut SeleneState<BackendData>, line: &str) {
     if line.is_empty() {
         return;
     }
-    let (cmd, rest) = line.split_once(' ').unwrap_or((line, ""));
-    match cmd {
-        // `move-to-workspace <indeks> <tytuł okna>`
-        "move-to-workspace" => {
-            let (ws, title) = rest.split_once(' ').unwrap_or((rest, ""));
-            if let Ok(ws) = ws.parse::<usize>() {
-                crate::seat::move_window_by_title(state, title, ws);
-            }
-        }
-        // `workspace-count <n>` — zmiana liczby przestrzeni bez restartu sesji.
+    // Commands may use a space or a tab after the verb (`preview` and
+    // `minimize` send tab-separated fields). Split at the earliest separator.
+    //
+    // Polecenia mogą mieć po nazwie spację albo tabulator („preview” i
+    // „minimize” wysyłają pola rozdzielone tabulatorami). Dzielimy na pierwszym
+    // separatorze.
+    let (command, rest) = match line.find([' ', '\t']) {
+        Some(index) => (&line[..index], &line[index + 1..]),
+        None => (line, ""),
+    };
+    match command {
         "workspace-count" => {
             if let Ok(count) = rest.trim().parse::<usize>() {
-                state.set_workspace_count(count);
-                if std::env::var("SELENE_STATS").is_ok() {
-                    eprintln!("selene/control: workspace-count = {}", state.ws_count);
-                }
-            }
-        }
-        // `workspace-corner <0|1>` — przełączanie przestrzeni dolnymi rogami ekranu.
-        "workspace-corner" => {
-            state.set_workspace_corner_switch(matches!(rest.trim(), "1" | "true" | "on"));
-            if std::env::var("SELENE_STATS").is_ok() {
-                eprintln!(
-                    "selene/control: workspace-corner = {}",
-                    state.ws_corner_switch
+                workspace::set_workspace_count(state, count);
+                info!(
+                    count = state.workspace_layout.count(),
+                    "luna-control: workspace-count"
                 );
             }
         }
-        // `idle-reload` — przeładuj `~/.config/luna/idle.conf` bez wylogowania.
-        // Ustawienia zapisują plik i wysyłają to polecenie; Selene od razu
-        // przelicza progi wygaszania/blokady/usypiania.
-        "idle-reload" => {
-            state.reload_idle();
-            if std::env::var("SELENE_STATS").is_ok() {
-                eprintln!(
-                    "selene/control: idle screen_off={} lock={} suspend={}",
-                    state.idle.screen_off_secs, state.idle.lock_secs, state.idle.suspend_secs
-                );
+        "workspace-switch" => {
+            if let Ok(index) = rest.trim().parse::<usize>() {
+                workspace::switch_workspace(state, index);
+                info!(index = index + 1, "luna-control: workspace-switch");
             }
         }
-        // `workspace-overview-corner <0|1>` — podgląd Super+Tab w lewym górnym rogu.
-        "workspace-overview-corner" => {
-            state.set_workspace_overview_corner(matches!(rest.trim(), "1" | "true" | "on"));
-            if std::env::var("SELENE_STATS").is_ok() {
-                eprintln!(
-                    "selene/control: workspace-overview-corner = {}",
-                    state.ws_overview_corner
-                );
-            }
-        }
-        // `input repeat <opóźnienie_ms> <klawisze/s>` oraz `input natural-scroll <0|1>`.
-        "input" => {
-            let (what, values) = rest.split_once(' ').unwrap_or((rest, ""));
-            match what.trim() {
-                "repeat" => {
-                    let mut parts = values.split_whitespace();
-                    if let (Some(delay), Some(rate)) = (parts.next(), parts.next()) {
-                        if let (Ok(delay), Ok(rate)) = (delay.parse::<u32>(), rate.parse::<u32>()) {
-                            state.repeat_delay = delay.clamp(100, 2000);
-                            state.repeat_rate = rate.clamp(5, 60);
-                            for keyboard in &state.keyboards {
-                                if keyboard.version() >= 4 {
-                                    let _ = keyboard.send_event(
-                                        wayland_server::protocol::wl_keyboard::Event::RepeatInfo {
-                                            rate: state.repeat_rate as i32,
-                                            delay: state.repeat_delay as i32,
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-                "natural-scroll" => {
-                    state.natural_scroll = matches!(values.trim(), "1" | "true" | "on");
-                }
-                _ => {}
-            }
-        }
-        // `workspace-name <indeks> <nazwa>` — zmiana nazwy bez restartu sesji.
         "workspace-name" => {
             let (index, name) = rest.split_once(' ').unwrap_or((rest, ""));
             if let Ok(index) = index.parse::<usize>() {
-                state.set_workspace_name(index, name);
-                if std::env::var("SELENE_STATS").is_ok() {
-                    eprintln!(
-                        "selene/control: workspace {} → {:?}",
-                        index + 1,
-                        state.workspace_name(index)
-                    );
+                workspace::set_workspace_name(state, index, name);
+                info!(index = index + 1, "luna-control: workspace-name");
+            }
+        }
+        "workspace-corner" => {
+            workspace::set_corner_switch(state, matches!(rest.trim(), "1" | "true" | "on"));
+        }
+        "workspace-overview-corner" => {
+            workspace::set_overview_corner(state, matches!(rest.trim(), "1" | "true" | "on"));
+        }
+        "move-to-workspace" => {
+            let (index, title) = rest.split_once(' ').unwrap_or((rest, ""));
+            if let Ok(index) = index.parse::<usize>() {
+                if !workspace::move_window_by_title(state, title, index) {
+                    warn!(title, "luna-control: nie znaleziono okna do przeniesienia");
                 }
             }
         }
-        // `windows` — diagnostyka: lista okien w modelu kompozycji.
-        "windows" => {
-            let ws = *state.ws_current.lock_or_recover();
-            let wins = state.windows.lock_or_recover();
-            eprintln!("selene/control: okna={} ws={ws}", wins.len());
-            for (i, w) in wins.iter().enumerate() {
-                eprintln!(
-                    "selene/control:   [{i}] mapped={} min={} popup={} layer={} z={} \"{}\" {}x{} @ ({:.0},{:.0}) data={}x{}",
-                    w.mapped,
-                    w.minimized,
-                    w.popup,
-                    w.layer,
-                    w.z,
-                    w.title,
-                    w.width,
-                    w.height,
-                    w.x,
-                    w.y,
-                    w.data.width,
-                    w.data.height
-                );
-            }
+        "input" => handle_input(state, rest.trim()),
+        "idle-reload" => {
+            // Idle timers are not migrated yet; accepting the command keeps the
+            // Settings switch functional for future work.
+            //
+            // Timery bezczynności nie są jeszcze przeniesione; przyjęcie polecenia
+            // pozwala zachować działanie przełącznika w Ustawieniach.
+            info!("luna-control: idle-reload (bez aktywnego idle w tej wersji)");
         }
-        // `dmabuf` — czy `zwp_linux_dmabuf_v1` jest ogłoszony (tylko z GPU).
-        "dmabuf" => {
-            let (formats, modifiers) = crate::dmabuf::counts();
-            eprintln!(
-                "selene/control: dmabuf enabled={} formats={formats} modifiers={modifiers}",
-                crate::dmabuf::enabled()
-            );
+        "power-saver" => {
+            info!(value = rest.trim(), "luna-control: power-saver");
         }
-        // `cursor` — bieżący obraz kursora (kształt z `wp_cursor_shape_v1`,
-        // obraz klienta albo domyślna strzałka); `cursor shape <nazwa>` wymusza
-        // kształt do zrzutów/testów.
-        "cursor" => {
-            let rest = rest.trim();
-            if let Some(name) = rest.strip_prefix("shape ") {
-                let name = name.trim();
-                if !name.is_empty() {
-                    *state.cursor_image.lock_or_recover() =
-                        crate::state::CursorImage::Shape(name.to_owned());
-                }
-            } else if rest == "default" {
-                *state.cursor_image.lock_or_recover() = crate::state::CursorImage::Default;
-            }
-            let image = state.cursor_image.lock_or_recover().clone();
-            let (w, h) = match &image {
-                crate::state::CursorImage::Custom { data, .. } => (data.width, data.height),
-                _ => (0, 0),
-            };
-            let constraint = if crate::pointer_constraints::active_locked(state) {
-                "locked"
-            } else if crate::pointer_constraints::active_confined(state) {
-                "confined"
-            } else {
-                "none"
-            };
-            eprintln!(
-                "selene/control: cursor image={image:?} surface={} size={w}x{h} pointers={} focus={:?} constraint={constraint} ime={} grab={}",
-                state.cursor_surface.is_some(),
-                state.pointers.len(),
-                state.pointer_focus.as_ref().map(|(slot, _)| *slot),
-                state.ime.active_input.is_some(),
-                state.ime.input_method.as_ref().is_some_and(|im| im.grab.is_some())
-            );
-        }
-        // `clipboard` — stan schowka bez podglądania danych. Pozwala ustalić,
-        // czy po skopiowaniu w aplikacji źródło w ogóle dotarło do kompozytora
-        // (`kind=wayland` = klient Wayland, `control` = menedżer), a także czy
-        // Xwayland ma urządzenie danych (uczestniczy w moście X11 ↔ Wayland).
-        "clipboard" => {
-            let describe = |selection: &Option<crate::data::SelectionSource>| match selection {
-                Some(source) => format!(
-                    "kind={} source={:?} mimes={:?}",
-                    source.kind(),
-                    source.id().protocol_id(),
-                    source.mimes()
-                ),
-                None => "none".to_owned(),
-            };
-            eprintln!(
-                "selene/control: clipboard selection={} primary={} devices={} primary_devices={} control_devices={}",
-                describe(&state.selection),
-                describe(&state.primary_selection),
-                state.data_devices.len(),
-                state.primary_devices.len(),
-                state.control_devices.len()
-            );
-        }
-        // `outputs` — geometria monitorów (testy sesji liczą z niej współrzędne).
-        "outputs" => {
-            let outs = state.outputs.lock_or_recover();
-            eprintln!("selene/control: outputs={}", outs.len());
-            for (i, o) in outs.iter().enumerate() {
-                eprintln!(
-                    "selene/control:   output {i} {} {}x{} @ ({},{})",
-                    o.name, o.width, o.height, o.x, o.y
-                );
-            }
-        }
-        // `x11` — diagnostyka XWayland/XWM: ekran, właściciel WM, liczba okien.
-        // Używane przez `scripts/x11-smoke.sh` i przy diagnozie „aplikacja X11 się nie mapuje”.
-        "x11" => match crate::xwm::global() {
-            Some(xwm) => {
-                let s = xwm.status();
-                eprintln!(
-                    "selene/control: x11 display=:{} wm={} managed={} windows={}",
-                    s.display, s.is_wm, s.managed, s.windows
-                );
-                for (win, info) in xwm.managed_info() {
-                    eprintln!(
-                        "selene/control:   x11 0x{win:x} \"{}\" content={}x{} border={} csd={} over={}",
-                        info.title,
-                        info.width,
-                        info.height,
-                        info.border,
-                        info.client_decorations,
-                        info.override_redirect
-                    );
-                }
-            }
-            None => eprintln!("selene/control: x11 display=- wm=false managed=0 windows=0"),
-        },
-        // `screenshot` — zapis klatek wszystkich monitorów (bez palety; do skryptów).
-        "screenshot" => {
-            crate::screenshot::close(state);
-            if std::env::var("SELENE_STATS").is_ok() {
-                eprintln!("selene/control: zrzut ekranu");
-            }
-            state
-                .screenshot
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        // `screenshot-ui` — otwiera paletę zrzutów (jak Super+F12).
-        "screenshot-ui" => crate::screenshot::open(state),
-        // `night-light <0..100>` — siła ciepłej korekty gamma.
         "night-light" => {
-            if let Ok(percent) = rest.parse::<u8>() {
-                state
-                    .night_light
-                    .store(percent.min(100), std::sync::atomic::Ordering::Relaxed);
-                if std::env::var("SELENE_STATS").is_ok() {
-                    eprintln!("selene/control: night light {percent}%");
+            info!(value = rest.trim(), "luna-control: night-light");
+        }
+        "output-position" => handle_output_position(state, rest.trim()),
+        "overview" => state.toggle_overview(),
+        "overview-next" => state.overview_cycle(false),
+        "overview-prev" => state.overview_cycle(true),
+        "overview-activate" => state.overview_activate(),
+        "screenshot" => match rest.trim() {
+            "" => state.request_screenshot(),
+            "all" => state.request_screenshot_all(),
+            "region" => state.request_screenshot_region(),
+            other => {
+                if let Some(name) = other.strip_prefix("output ") {
+                    state.request_screenshot_output(name.trim());
+                } else {
+                    warn!(mode = other, "luna-control: nieznany tryb zrzutu");
                 }
             }
-        }
-        // `output-mode <złącze> <WxH@Hz|auto>` — zmiana trybu monitora na żywo.
-        "output-mode" => {
-            let (name, value) = rest.split_once(' ').unwrap_or((rest, "auto"));
-            let name = name.trim();
-            if name.is_empty() {
+        },
+        // Taskbar hover asks for a static window preview. The line is
+        // `preview<TAB><nonce><TAB><app-id><TAB><title>`; the title is the rest
+        // of the line (the app id may be empty).
+        //
+        // Najechanie na taskbar prosi o statyczny podgląd okna. Linia ma postać
+        // `preview<TAB><nonce><TAB><app-id><TAB><tytuł>`; tytuł to reszta linii
+        // (identyfikator aplikacji może być pusty).
+        "preview" => {
+            let (nonce, remainder) = rest.split_once('\t').unwrap_or((rest, ""));
+            let Ok(nonce) = nonce.trim().parse::<u64>() else {
+                warn!("luna-control: preview bez tokenu");
+                return;
+            };
+            let (app_id, title) = remainder.split_once('\t').unwrap_or(("", remainder));
+            let title = title.trim();
+            if title.is_empty() {
+                warn!("luna-control: preview bez tytułu");
                 return;
             }
-            let value = value.trim();
-            let mode = if value.is_empty() || value.eq_ignore_ascii_case("auto") {
-                None
-            } else {
-                match libluna_core::OutputMode::parse(value) {
-                    Some(mode) => Some(mode),
-                    None => {
-                        if std::env::var("SELENE_STATS").is_ok() {
-                            eprintln!("selene/control: nieznany tryb {value}");
-                        }
-                        return;
+            let app_id = app_id.trim();
+            let Some(output) = active_output(state) else {
+                warn!("luna-control: preview bez wyjścia");
+                return;
+            };
+            state.preview_jobs.clear();
+            state.preview_jobs.push(PreviewJob {
+                output: output.name().to_owned(),
+                nonce,
+                app_id: app_id.to_owned(),
+                title: title.to_owned(),
+                path: crate::screenshot::preview_path(),
+            });
+            state.backend_data.reset_buffers(&output);
+            info!(nonce, app_id, title, "luna-control: preview");
+        }
+        // A CSD app (e.g. Luna Settings) asks to hide its own window. xdg-shell 6
+        // has no `set_minimized`, so the client sends this command instead.
+        //
+        // Aplikacja z własnymi dekoracjami (np. Ustawienia) prosi o ukrycie
+        // swojego okna. xdg-shell 6 nie ma `set_minimized`, więc klient wysyła
+        // to polecenie.
+        "minimize" => {
+            let (app_id, title) = rest.split_once('\t').unwrap_or(("", rest));
+            let title = title.trim();
+            let app_id = app_id.trim();
+            if title.is_empty() {
+                warn!("luna-control: minimize bez tytułu");
+                return;
+            }
+            match state.window_by_preview(app_id, title) {
+                Some(window) => {
+                    crate::handlers::foreign_toplevel::minimize_window(state, &window);
+                    info!(app_id, title, "luna-control: minimize");
+                }
+                None => {
+                    warn!(
+                        app_id,
+                        title, "luna-control: nie znaleziono okna do minimalizacji"
+                    )
+                }
+            }
+        }
+        "launcher-opened" => {
+            if state.launcher_prev_focus.is_none() {
+                state.launcher_prev_focus = state.last_window_focus;
+            }
+            state.focus_launcher_layer();
+            info!("luna-control: launcher-opened");
+        }
+        "launcher-closed" => {
+            if let Some(id) = state.launcher_prev_focus.take() {
+                // Only take focus back if no new window grabbed it in the
+                // meantime (e.g. the app the user launched from the grid).
+                //
+                // Oddajemy focus tylko wtedy, gdy żadne nowe okno go nie
+                // przejęło (np. aplikacja uruchomiona z siatki).
+                if state.focused_window.is_none() || state.focused_window == Some(id) {
+                    if let Some(window) = state.window_by_id(id) {
+                        focus_window(state, &window, SERIAL_COUNTER.next_serial());
+                    } else if let Some(keyboard) = state.seat.get_keyboard() {
+                        keyboard.set_focus(state, None, SERIAL_COUNTER.next_serial());
                     }
                 }
-            };
-            // Zapis, żeby wybór przetrwał restart sesji.
-            let mut settings = libluna_core::DisplaySettings::load();
-            settings.set_mode(name, mode);
-            let _ = settings.save();
-            *state.display_request.lock_or_recover() = Some((name.to_owned(), mode));
-            if std::env::var("SELENE_STATS").is_ok() {
-                eprintln!("selene/control: output {name} -> {value}");
             }
+            info!("luna-control: launcher-closed");
         }
-        // `output-position <złącze> <x> <y>` — przesunięcie monitora w układzie.
-        "output-position" => {
-            let mut parts = rest.split(' ');
-            let name = parts.next().unwrap_or_default().trim();
-            let x = parts
-                .next()
-                .and_then(|value| value.trim().parse::<i32>().ok());
-            let y = parts
-                .next()
-                .and_then(|value| value.trim().parse::<i32>().ok());
-            let (Some(x), Some(y)) = (x, y) else {
-                return;
-            };
-            if name.is_empty() {
-                return;
-            }
-            let mut settings = libluna_core::DisplaySettings::load();
-            settings.set_position(name, Some((x, y)));
-            let _ = settings.save();
-            *state.position_request.lock_or_recover() = Some((name.to_owned(), x, y));
-            if std::env::var("SELENE_STATS").is_ok() {
-                eprintln!("selene/control: output {name} at {x},{y}");
-            }
+        "output-mode" => {
+            info!(
+                value = rest.trim(),
+                "luna-control: output-mode (zmiana trybu wymaga backendu DRM)"
+            );
         }
-        // `power-saver <0|1>` — ograniczenie tempa prezentacji.
-        "power-saver" => {
-            let on = matches!(rest.trim(), "1" | "on" | "true");
-            state
-                .power_saver
-                .store(on, std::sync::atomic::Ordering::Relaxed);
-            if std::env::var("SELENE_STATS").is_ok() {
-                eprintln!(
-                    "selene/control: power saver {}",
-                    if on { "on" } else { "off" }
-                );
-            }
+        "outputs" | "windows" | "dmabuf" | "cursor" | "clipboard" => {
+            tracing::debug!(command, "luna-control: diagnostyka");
         }
-        _ => {
-            if std::env::var("SELENE_STATS").is_ok() {
-                eprintln!("selene/control: nieznane polecenie: {line}");
-            }
-        }
+        other => warn!(other, "luna-control: nieznane polecenie"),
     }
+}
+
+fn handle_input<BackendData: Backend>(state: &mut SeleneState<BackendData>, rest: &str) {
+    let (what, values) = rest.split_once(' ').unwrap_or((rest, ""));
+    match what.trim() {
+        "repeat" => {
+            let mut parts = values.split_whitespace();
+            if let (Some(delay), Some(rate)) = (parts.next(), parts.next()) {
+                if let (Ok(delay), Ok(rate)) = (delay.parse::<u32>(), rate.parse::<u32>()) {
+                    let delay = delay.clamp(100, 2000) as i32;
+                    let rate = rate.clamp(5, 60) as i32;
+                    if let Some(keyboard) = state.seat.get_keyboard() {
+                        keyboard.change_repeat_info(rate, delay);
+                    }
+                    info!(delay, rate, "luna-control: input repeat");
+                }
+            }
+        }
+        "natural-scroll" => {
+            info!(value = values.trim(), "luna-control: natural-scroll");
+        }
+        _ => {}
+    }
+}
+
+fn handle_output_position<BackendData: Backend>(state: &mut SeleneState<BackendData>, rest: &str) {
+    let mut parts = rest.split_whitespace();
+    let (Some(name), Some(x), Some(y)) = (parts.next(), parts.next(), parts.next()) else {
+        return;
+    };
+    let (Ok(x), Ok(y)) = (x.parse::<i32>(), y.parse::<i32>()) else {
+        return;
+    };
+    let Some(output) = state
+        .space
+        .outputs()
+        .find(|output| output.name() == name)
+        .cloned()
+    else {
+        warn!(name, "luna-control: nie znam wyjścia");
+        return;
+    };
+    state.space.map_output(&output, (x, y));
+    crate::wm::fixup_positions(state);
+    state.write_monitors_snapshot();
+    info!(name, x, y, "luna-control: output-position");
 }

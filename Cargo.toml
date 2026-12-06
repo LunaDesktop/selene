@@ -3,9 +3,9 @@ name = "selene"
 version = "0.0.19"
 edition = "2021"
 license = "GPL-3.0-or-later"
-rust-version = "1.80"
+rust-version = "1.80.1"
 authors = ["Patryk Szkudlarek / libLuna contributors"]
-description = "Selene — kompozytor Wayland środowiska Luna (bez smithay; własna implementacja na wayland-server)."
+description = "Selene — kompozytor Wayland środowiska Luna, zbudowany na Smithayu."
 # repository = "https://github.com/mijsys/selene"
 
 [workspace]
@@ -16,35 +16,62 @@ name = "selene"
 path = "src/main.rs"
 
 [dependencies]
-libluna-core = { path = "../libluna/crates/libluna-core", version = "0.0.9" }
-libluna-render = { path = "../libluna/crates/libluna-render", version = "0.0.9" }
-libluna-i18n = { path = "../libluna/crates/libluna-i18n", version = "0.0.9" }
-libluna-platform = { path = "../libluna/crates/libluna-platform", version = "0.0.9" }
-libluna-widgets = { path = "../libluna/crates/libluna-widgets", version = "0.0.9" }
+# Smithay 0.7 — backend DRM/KMS + GBM + EGL + libinput + libseat + winit.
+# `use_system_lib` używa systemowego libwayland-server (spójnego z Xwaylandem
+# i klientami w systemie), a nie statycznej kopii wbudowanej w crate.
+smithay = { version = "0.7.0", default-features = false, features = [
+    "use_system_lib",
+    "backend_egl",
+    "backend_winit",
+    "backend_drm",
+    "backend_gbm",
+    "backend_udev",
+    "backend_libinput",
+    "backend_session_libseat",
+    "desktop",
+    "renderer_gl",
+    "renderer_multi",
+    "wayland_frontend",
+] }
 
-wayland-server = "0.31"
-# Wymagane przez kod generowany przez `wayland-scanner` (interfejsy niskopoziomowe).
-wayland-backend = "0.3"
-wayland-protocols = { version = "0.32", features = ["server", "unstable", "staging"] }
-# Generowanie serwerowych bindingów dla protokołów, których nie ma w
-# `wayland-protocols` (input-method-v2, virtual-keyboard).
-wayland-scanner = "0.31"
-wayland-protocols-wlr = { version = "0.3", features = ["server"] }
-rustix = { version = "0.38", features = ["event", "fs", "time", "mm", "pipe"] }
-x11rb = { version = "0.14.0", features = ["composite"] }
-xkbcommon = { version = "0.7", default-features = false }
-# Motywy kursorów XCursor (kształty dla `wp_cursor_shape_v1`) — ta sama biblioteka,
-# której używa `libluna-platform`.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+thiserror = "2"
+bitflags = "2"
+profiling = "1"
+# Układ klawiatury i kursory XCursor są częścią konfiguracji Selene.
+xkbcommon = { version = "0.8", default-features = false }
 xcursor = "0.3"
-libc = "0.2"
+# Tapeta pulpitu: dekodowanie PNG i skalowanie „cover" z libLuna.
+libluna-render = { path = "../libluna/crates/libluna-render", version = "0.0.9" }
+# Ikony wektorowe Luny (te same co taskbar/launcher) dla przełącznika okien.
+libluna-widgets = { path = "../libluna/crates/libluna-widgets", version = "0.0.9" }
+# Wspólne pliki konfiguracji Luny (`workspaces.conf`, `shortcuts.conf`).
+libluna-core = { path = "../libluna/crates/libluna-core", version = "0.0.9" }
+# Skaner connectorów/CRTC w backendzie udev korzysta bezpośrednio z ioctl DRM.
+drm = "0.14"
+
+[features]
+# Backendy są zawsze kompilowane, ale flagi pozwalają zostawić zgodność
+# z blokami `#[cfg(feature = ...)]` przeniesionymi z Anvila.
+default = ["winit", "udev", "egl"]
+winit = []
+udev = []
+egl = []
 
 [dev-dependencies]
-# Klient Waylanda używany wyłącznie przez `examples/subsurface-probe.rs` —
-# integracyjny test `wl_subcompositor` bez zewnętrznych aplikacji.
+# Klient Waylanda używany wyłącznie przez przykłady diagnostyczne.
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 smithay-client-toolkit = "0.19"
+x11rb = { version = "0.14", features = ["composite"] }
+rustix = { version = "0.38", features = ["event", "fs", "time", "mm", "pipe"] }
+
+# `x11rb` jest używane wyłącznie przez `examples/x11-probe.rs`; nie trafia do
+# binarnego kompozytora, więc cargo nie widzi go w normalnym buildzie.
+[lints.cargo]
+unused_dependencies = "allow"
 
 [profile.dev.package."*"]
 opt-level = 2
