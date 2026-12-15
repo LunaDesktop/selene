@@ -1548,24 +1548,16 @@ impl SeleneState<UdevData> {
             // and do some prediction for the next repaint.
             let repaint_delay = Duration::from_secs_f64(frame_duration.as_secs_f64() * 0.6f64);
 
-            let timer = if surface
-                .render_node
-                .map(|render_node| render_node != self.backend_data.primary_gpu)
-                .unwrap_or(true)
-            {
-                // However, if we need to do a copy, that might not be enough.
-                // (And without actual comparision to previous frames we cannot really know.)
-                // So lets ignore that in those cases to avoid thrashing performance.
-                trace!("scheduling repaint timer immediately on {:?}", crtc);
-                Timer::immediate()
-            } else {
-                trace!(
-                    "scheduling repaint timer with delay {:?} on {:?}",
-                    repaint_delay,
-                    crtc
-                );
-                Timer::from_duration(repaint_delay)
-            };
+            // Never use an immediate timer here. A render node can differ from
+            // the scan-out node even on a single physical GPU; treating that as
+            // a reason to repaint immediately creates an unbounded render loop.
+            // The repaint delay keeps the compositor paced below the next vblank.
+            trace!(
+                "scheduling repaint timer with delay {:?} on {:?}",
+                repaint_delay,
+                crtc
+            );
+            let timer = Timer::from_duration(repaint_delay);
 
             self.handle
                 .insert_source(timer, move |_, _, data| {
