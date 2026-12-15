@@ -43,11 +43,11 @@ profiling = "1"
 xkbcommon = { version = "0.8", default-features = false }
 xcursor = "0.3"
 # Tapeta pulpitu: dekodowanie PNG i skalowanie „cover" z libLuna.
-libluna-render = { path = "../libluna/crates/libluna-render", version = "0.0.9" }
+libluna-render = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-render", version = "0.0.9" }
 # Ikony wektorowe Luny (te same co taskbar/launcher) dla przełącznika okien.
-libluna-widgets = { path = "../libluna/crates/libluna-widgets", version = "0.0.9" }
+libluna-widgets = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-widgets", version = "0.0.9" }
 # Wspólne pliki konfiguracji Luny (`workspaces.conf`, `shortcuts.conf`).
-libluna-core = { path = "../libluna/crates/libluna-core", version = "0.0.9" }
+libluna-core = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-core", version = "0.0.9" }
 # Skaner connectorów/CRTC w backendzie udev korzysta bezpośrednio z ioctl DRM.
 drm = "0.14"
 # Weryfikacja `SO_PEERCRED` dla gniazd Unix (pid/uid klienta).

@@ -897,10 +897,12 @@ dependencies = [
 [[package]]
 name = "libluna-core"
 version = "0.0.9"
+source = "git+https://github.com/LunaDesktop/libLuna.git#ef42efdc604e4b1b93646544cd23b7b0d8544cea"
 
 [[package]]
 name = "libluna-render"
 version = "0.0.9"
+source = "git+https://github.com/LunaDesktop/libLuna.git#ef42efdc604e4b1b93646544cd23b7b0d8544cea"
 dependencies = [
  "fontdue",
  "libluna-core",
@@ -912,6 +914,7 @@ dependencies = [
 [[package]]
 name = "libluna-widgets"
 version = "0.0.9"
+source = "git+https://github.com/LunaDesktop/libLuna.git#ef42efdc604e4b1b93646544cd23b7b0d8544cea"
 dependencies = [
  "libluna-core",
  "libluna-render",
@@ -994,6 +997,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "luna-text"
 version = "0.0.9"
+source = "git+https://github.com/LunaDesktop/libLuna.git#ef42efdc604e4b1b93646544cd23b7b0d8544cea"
 dependencies = [
  "harfrust",
  "read-fonts",

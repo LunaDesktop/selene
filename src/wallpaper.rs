@@ -46,7 +46,7 @@ const STAMP_INTERVAL: Duration = Duration::from_millis(500);
 /// The PNG embedded in the binary as a last-resort background.
 ///
 /// Wbudowany PNG używany, gdy użytkownik nie wybrał własnej tapety.
-const FALLBACK_PNG: &[u8] = include_bytes!("../../assets/branding/paganlinux.png");
+const FALLBACK_PNG: &[u8] = include_bytes!("../assets/branding/paganlinux.png");
 
 /// Decoded source image, keyed by the config stamp.
 ///
