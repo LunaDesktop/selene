@@ -468,6 +468,8 @@ pub fn render_output<'a, 'd, 'p, R>(
     screenshot: Option<(&std::path::Path, Option<Rectangle<i32, Physical>>)>,
     region: Option<&crate::state::RegionSelect>,
     preview: Option<(u64, &'p std::path::Path, &'p WindowElement)>,
+    record: Option<&mut crate::record::Recorder>,
+    screencopy: Option<crate::handlers::screencopy::ScreencopyJob>,
     renderer: &'a mut R,
     framebuffer: &'a mut R::Framebuffer<'_>,
     damage_tracker: &'d mut OutputDamageTracker,
@@ -495,6 +497,18 @@ where
         {
             tracing::warn!(%err, path = %path.display(), "zrzut ekranu nie powiódł się");
         }
+    }
+    if let Some(recorder) = record {
+        // winit's GLES readback is bottom-up; `capture_rgba` flips it for us.
+        //
+        // Odczyt GLES w winit jest od dołu; `capture_rgba` odwraca go za nas.
+        recorder.capture_frame(renderer, output, &elements, clear_color, true);
+    }
+    if let Some(job) = screencopy {
+        // winit's GLES readback is bottom-up; `capture_rgba` flips it for us.
+        //
+        // Odczyt GLES w winit jest od dołu; `capture_rgba` odwraca go za nas.
+        job.render(renderer, output, &elements, clear_color, true);
     }
     if let Some((nonce, path, window)) = preview {
         // winit uses the plain GLES renderer, whose readback is bottom-up.

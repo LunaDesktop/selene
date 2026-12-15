@@ -224,6 +224,76 @@ pub fn clamp_location_to_work_area<B: Backend + 'static>(
     clamp_location_to_areas(location, window.geometry().size, &areas)
 }
 
+/// Pulls a dragged window to within a few pixels of another window's edges.
+///
+/// Alignment is per axis and only applies when the windows overlap on the other
+/// axis, so a window does not jump toward an unrelated window across the screen.
+///
+/// Przyciąga przeciągane okno do krawędzi innego okna, gdy jest blisko.
+/// Wyrównanie liczymy osobno dla każdej osi i tylko gdy okna nachodzą na siebie
+/// w drugiej osi, żeby okno nie skakało do odległego okna po drugiej stronie.
+pub fn magnetic_snap_location<B: Backend + 'static>(
+    state: &SeleneState<B>,
+    window: &WindowElement,
+    desired: Point<i32, Logical>,
+    size: Size<i32, Logical>,
+) -> Point<i32, Logical> {
+    const MAGNET: i32 = 10;
+    if size.w <= 0 || size.h <= 0 {
+        return desired;
+    }
+    let id = window.id();
+    let mut best_x: Option<(i32, i32)> = None;
+    let mut best_y: Option<(i32, i32)> = None;
+
+    for other in state.space.elements() {
+        if other.id() == id {
+            continue;
+        }
+        let Some(other) = state.space.element_geometry(other) else {
+            continue;
+        };
+        if other.size.w <= 0 || other.size.h <= 0 {
+            continue;
+        }
+        let same_row = desired.y < other.loc.y + other.size.h && desired.y + size.h > other.loc.y;
+        let same_column =
+            desired.x < other.loc.x + other.size.w && desired.x + size.w > other.loc.x;
+
+        if same_row {
+            for target in [
+                other.loc.x,
+                other.loc.x - size.w,
+                other.loc.x + other.size.w,
+                other.loc.x + other.size.w - size.w,
+            ] {
+                let delta = (target - desired.x).abs();
+                if delta <= MAGNET && best_x.map(|(best, _)| delta < best).unwrap_or(true) {
+                    best_x = Some((delta, target));
+                }
+            }
+        }
+        if same_column {
+            for target in [
+                other.loc.y,
+                other.loc.y - size.h,
+                other.loc.y + other.size.h,
+                other.loc.y + other.size.h - size.h,
+            ] {
+                let delta = (target - desired.y).abs();
+                if delta <= MAGNET && best_y.map(|(best, _)| delta < best).unwrap_or(true) {
+                    best_y = Some((delta, target));
+                }
+            }
+        }
+    }
+
+    Point::from((
+        best_x.map(|(_, x)| x).unwrap_or(desired.x),
+        best_y.map(|(_, y)| y).unwrap_or(desired.y),
+    ))
+}
+
 /// Moves a window back inside the work area if it escaped it.
 ///
 /// Przesuwa okno z powrotem do strefy roboczej, jeśli z niej wyjechało.
@@ -296,6 +366,47 @@ pub fn active_output<B: Backend + 'static>(state: &SeleneState<B>) -> Option<Out
         .cloned()
 }
 
+/// Centres `size` in `work_area`, adding a cascade offset.
+///
+/// The cascade is shifted back when it would push the window past the right or
+/// bottom edge, so a fresh window never starts partially off-screen.
+///
+/// Centruje okno w strefie roboczej z lekką kaskadą; kaskada nie wypycha okna
+/// poza prawą/dolną krawędź.
+fn centered_location(
+    work_area: Rectangle<i32, Logical>,
+    size: Size<i32, Logical>,
+    cascade: i32,
+) -> Point<i32, Logical> {
+    let centered = work_area.loc
+        + Point::from((
+            (work_area.size.w - size.w).max(0) / 2,
+            (work_area.size.h - size.h).max(0) / 2,
+        ));
+    let mut location = centered + Point::from((cascade, cascade));
+
+    if location.x + size.w > work_area.loc.x + work_area.size.w {
+        location.x = work_area.loc.x + (work_area.size.w - size.w).max(0) / 2;
+    }
+    if location.y + size.h > work_area.loc.y + work_area.size.h {
+        location.y = work_area.loc.y + (work_area.size.h - size.h).max(0) / 2;
+    }
+    location
+}
+
+/// Cascade step for the next window, ignoring `exclude` (the window itself).
+///
+/// Krok kaskady dla kolejnego okna; `exclude` to samo okno, gdy jest już
+/// zmapowane (przy ponownym centrowaniu).
+fn cascade_offset<B: Backend + 'static>(state: &SeleneState<B>, exclude: Option<WindowId>) -> i32 {
+    let others = state
+        .space
+        .elements()
+        .filter(|window| window.id() != exclude)
+        .count();
+    (others % 8) as i32 * 32
+}
+
 /// Puts a new window in the middle of the active work area.
 ///
 /// Each next window gets a small cascade offset so they don't sit exactly on
@@ -330,23 +441,88 @@ pub fn place_new_window<B: Backend + 'static>(
         });
     }
 
-    let cascade = (state.space.elements().count() % 8) as i32 * 32;
-    let centered = work_area.loc
-        + smithay::utils::Point::from((
-            (work_area.size.w - size.w).max(0) / 2,
-            (work_area.size.h - size.h).max(0) / 2,
-        ));
-    let mut location = centered + smithay::utils::Point::from((cascade, cascade));
-
-    // Kaskada nie może wypchnąć okna poza prawą/dolną krawędź strefy.
-    if location.x + size.w > work_area.loc.x + work_area.size.w {
-        location.x = work_area.loc.x + (work_area.size.w - size.w).max(0) / 2;
-    }
-    if location.y + size.h > work_area.loc.y + work_area.size.h {
-        location.y = work_area.loc.y + (work_area.size.h - size.h).max(0) / 2;
-    }
-
+    let location = centered_location(work_area, size, cascade_offset(state, None));
     state.space.map_element(window, location, activate);
+}
+
+/// Re-centres a fresh toplevel once the client reports its real size.
+///
+/// `new_toplevel` runs before the client's first commit, when the window
+/// geometry is still 0×0. Placement therefore uses a fallback size and a
+/// larger client would extend past the bottom of the screen. The first commit
+/// with the real geometry arrives through the post-commit hook; if the window
+/// is still at its fallback position (the user hasn't dragged it and it isn't
+/// maximized/fullscreen), centre it again with the real size.
+///
+/// Po pierwszym commicie znamy prawdziwy rozmiar okna. `new_toplevel` centruje
+/// je wcześniej z rozmiarem zapasowym, więc większe okno wystawało dołem poza
+/// ekran. Tutaj centrujemy je ponownie — o ile użytkownik go nie przeciągnął
+/// i klient nie prosi o maksymalizację/pełny ekran.
+pub fn settle_initial_placement<B: Backend + 'static>(
+    state: &mut SeleneState<B>,
+    surface: &WlSurface,
+) {
+    let Some(window) = state
+        .space
+        .elements()
+        .find(|window| window.wl_surface().as_deref() == Some(surface))
+        .cloned()
+    else {
+        return;
+    };
+    let Some(id) = window.id() else {
+        return;
+    };
+    let Some(fallback) = state.pending_initial_placement.get(&id).copied() else {
+        return;
+    };
+
+    let size = window.geometry().size;
+    if size.w <= 0 || size.h <= 0 {
+        // Initial commit without a buffer: geometry is not known yet.
+        //
+        // Pierwszy commit bez bufora: geometria jeszcze nieznana.
+        return;
+    }
+    state.pending_initial_placement.remove(&id);
+
+    // A user drag (or an immediate maximize) wins over our placement.
+    //
+    // Przeciągnięcie przez użytkownika (albo natychmiastowa maksymalizacja)
+    // ma pierwszeństwo przed naszym centrowaniem.
+    if state.space.element_location(&window) != Some(fallback) {
+        return;
+    }
+    if let Some(toplevel) = window.0.toplevel() {
+        let states = toplevel.current_state().states;
+        if states.contains(xdg_toplevel::State::Maximized)
+            || states.contains(xdg_toplevel::State::Fullscreen)
+        {
+            return;
+        }
+    }
+
+    let output = state
+        .space
+        .outputs_for_element(&window)
+        .into_iter()
+        .next()
+        .or_else(|| active_output(state));
+    let Some(output) = output else {
+        return;
+    };
+    let Some(work_area) = output_work_area(state, &output) else {
+        return;
+    };
+
+    // The size that matters for centring is capped to the work area; the
+    // client keeps its own size (it only receives `bounds` as a hint).
+    //
+    // Do centrowania przycinamy rozmiar do strefy roboczej; klient zachowuje
+    // swój rozmiar (dostaje tylko `bounds` jako wskazówkę).
+    let size = Size::from((size.w.min(work_area.size.w), size.h.min(work_area.size.h)));
+    let location = centered_location(work_area, size, cascade_offset(state, Some(id)));
+    state.space.map_element(window, location, false);
 }
 
 /// Raises the window, gives it keyboard focus and sends `Activated`.
@@ -391,7 +567,25 @@ pub fn focus_window<B: Backend + 'static>(
     if let Some(keyboard) = state.seat.get_keyboard() {
         keyboard.set_focus(state, Some(window.clone().into()), serial);
     }
+    let previous = state.focused_window;
     state.focused_window = window.id();
+    // The active-window ring lives in `ui_elements`, so a damage-driven output
+    // must be told to repaint when focus moves without a client commit.
+    //
+    // Obwódka aktywnego okna jest rysowana w `ui_elements`, więc wyjście
+    // sterowane uszkodzeniami trzeba poprosić o przerysowanie, gdy focus się
+    // zmienia bez commita klienta.
+    let mut outputs = state.space.outputs_for_element(window);
+    if let Some(previous) = previous.and_then(|id| state.window_by_id(id)) {
+        for output in state.space.outputs_for_element(&previous) {
+            if !outputs.iter().any(|candidate| candidate == &output) {
+                outputs.push(output);
+            }
+        }
+    }
+    for output in &outputs {
+        state.backend_data.request_repaint(output);
+    }
     debug!(window = ?window.id(), "focus");
 }
 
@@ -399,6 +593,10 @@ pub fn focus_window<B: Backend + 'static>(
 ///
 /// Prosi klienta o zamknięcie okna przez xdg-toplevel.
 pub fn close_window(window: &WindowElement) -> bool {
+    #[cfg(feature = "xwayland")]
+    if let Some(surface) = window.0.x11_surface() {
+        return surface.close().is_ok();
+    }
     if let Some(toplevel) = window.0.toplevel() {
         toplevel.send_close();
         true
@@ -411,6 +609,11 @@ pub fn close_window(window: &WindowElement) -> bool {
 ///
 /// Przełącza pełny ekran aktywnego okna.
 pub fn toggle_fullscreen<B: Backend + 'static>(state: &mut SeleneState<B>, window: &WindowElement) {
+    #[cfg(feature = "xwayland")]
+    if window.0.is_x11() {
+        state.toggle_fullscreen_x11(window);
+        return;
+    }
     let Some(toplevel) = window.0.toplevel().cloned() else {
         return;
     };
@@ -420,26 +623,10 @@ pub fn toggle_fullscreen<B: Backend + 'static>(state: &mut SeleneState<B>, windo
         .contains(xdg_toplevel::State::Fullscreen);
 
     if is_fullscreen {
-        toplevel.with_pending_state(|state| {
-            state.states.unset(xdg_toplevel::State::Fullscreen);
-            state.size = None;
-            state.fullscreen_output.take();
-        });
-        // Clear the marker regardless of which screen the window happens to be
-        // listed on; `outputs_for_element` can miss a window mid-transition.
+        // Restore the floating geometry remembered when entering fullscreen.
         //
-        // Czyścimy znacznik niezależnie od tego, na którym ekranie okno jest
-        // aktualnie wypisane; `outputs_for_element` może je pominąć w trakcie
-        // przejścia.
-        clear_fullscreen_marker(state, toplevel.wl_surface());
-        toplevel.send_pending_configure();
-        // A window leaving fullscreen is still sitting at the output origin,
-        // which is under the top panel. Pull it back into the work area before
-        // handing focus back.
-        //
-        // Okno wychodzące z pełnego ekranu wciąż siedzi w rogu wyjścia, czyli
-        // pod górnym panelem. Wciągamy je do strefy roboczej, zanim oddamy focus.
-        clamp_window_to_work_area(state, window);
+        // Przywracamy geometrię pływającą zapamiętaną przy wejściu w pełny ekran.
+        restore_floating(state, window);
         focus_window(state, window, SERIAL_COUNTER.next_serial());
         return;
     }
@@ -457,6 +644,10 @@ pub fn toggle_fullscreen<B: Backend + 'static>(state: &mut SeleneState<B>, windo
         return;
     };
 
+    if !window.is_maximized() {
+        remember_floating_geometry(state, window);
+    }
+    window.set_maximized(false);
     toplevel.with_pending_state(|state| {
         state.states.set(xdg_toplevel::State::Fullscreen);
         // Fullscreen i maximize wykluczają się w praktyce; klient nie powinien
@@ -485,20 +676,22 @@ pub fn toggle_fullscreen<B: Backend + 'static>(state: &mut SeleneState<B>, windo
 ///
 /// Przełącza maksymalizację (IPC i przycisk SSD).
 pub fn toggle_maximized<B: Backend + 'static>(state: &mut SeleneState<B>, window: &WindowElement) {
+    #[cfg(feature = "xwayland")]
+    if window.0.is_x11() {
+        state.toggle_maximized_x11(window);
+        return;
+    }
     let Some(toplevel) = window.0.toplevel().cloned() else {
         return;
     };
-    let maximized = toplevel
-        .current_state()
-        .states
-        .contains(xdg_toplevel::State::Maximized);
+    let maximized = window.is_maximized()
+        || toplevel
+            .current_state()
+            .states
+            .contains(xdg_toplevel::State::Maximized);
 
     if maximized {
-        toplevel.with_pending_state(|state| {
-            state.states.unset(xdg_toplevel::State::Maximized);
-            state.size = None;
-        });
-        toplevel.send_pending_configure();
+        restore_floating(state, window);
         return;
     }
 
@@ -520,6 +713,8 @@ pub fn toggle_maximized<B: Backend + 'static>(state: &mut SeleneState<B>, window
         return;
     };
 
+    remember_floating_geometry(state, window);
+    window.set_maximized(true);
     toplevel.with_pending_state(|state| {
         state.states.set(xdg_toplevel::State::Maximized);
         state.size = Some(area.size);
@@ -532,6 +727,11 @@ pub fn toggle_maximized<B: Backend + 'static>(state: &mut SeleneState<B>, window
 ///
 /// Maksymalizuje okno (najpierw wychodząc z pełnego ekranu, jeśli trzeba).
 pub fn maximize_window<B: Backend + 'static>(state: &mut SeleneState<B>, window: &WindowElement) {
+    #[cfg(feature = "xwayland")]
+    if window.0.is_x11() {
+        state.maximize_window_x11(window);
+        return;
+    }
     let toplevel = window.0.toplevel().cloned();
     let states = toplevel
         .as_ref()
@@ -560,25 +760,126 @@ pub fn maximize_window<B: Backend + 'static>(state: &mut SeleneState<B>, window:
 ///
 /// Przywraca okno z pełnego ekranu lub maksymalizacji.
 pub fn restore_window<B: Backend + 'static>(state: &mut SeleneState<B>, window: &WindowElement) {
+    #[cfg(feature = "xwayland")]
+    if window.0.is_x11() {
+        state.restore_window_x11(window);
+        return;
+    }
     let Some(toplevel) = window.0.toplevel().cloned() else {
         return;
     };
     let current = toplevel.current_state();
-    if current.states.contains(xdg_toplevel::State::Fullscreen) {
-        toggle_fullscreen(state, window);
-    } else if current.states.contains(xdg_toplevel::State::Maximized) {
-        toggle_maximized(state, window);
+    if current.states.contains(xdg_toplevel::State::Fullscreen)
+        || current.states.contains(xdg_toplevel::State::Maximized)
+        || window.is_maximized()
+    {
+        restore_floating(state, window);
     }
 }
 
-/// Snaps a window to the left or right half of the output work area.
+/// Screen edge or corner a dragged window snaps to.
 ///
-/// Przyciąga okno do lewej lub prawej połowy strefy roboczej.
-pub fn snap_window<B: Backend + 'static>(
+/// Krawędź lub róg ekranu, do którego przyciągane jest przeciągane okno.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapZone {
+    Left,
+    Right,
+    /// Bottom edge: bottom half of the work area.
+    ///
+    /// Dolna krawędź: dolna połowa strefy roboczej.
+    Bottom,
+    /// Top edge: maximize to the work area.
+    Maximize,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl SnapZone {
+    /// How close (logical px) the pointer must be to an edge to arm a zone.
+    ///
+    /// Jak blisko (px logiczne) musi być kursor od krawędzi, żeby uzbroić strefę.
+    const EDGE: f64 = 24.0;
+
+    /// Picks the snap zone for a pointer position inside `area`.
+    ///
+    /// Wybiera strefę przyciągania dla pozycji kursora w `area`.
+    pub fn from_pointer(
+        area: Rectangle<i32, Logical>,
+        pointer: Point<f64, Logical>,
+    ) -> Option<Self> {
+        let left = area.loc.x as f64;
+        let top = area.loc.y as f64;
+        let right = left + area.size.w as f64;
+        let bottom = top + area.size.h as f64;
+        let near_left = pointer.x - left <= Self::EDGE;
+        let near_right = right - pointer.x <= Self::EDGE;
+        let near_top = pointer.y - top <= Self::EDGE;
+        let near_bottom = bottom - pointer.y <= Self::EDGE;
+        match (near_left, near_right, near_top, near_bottom) {
+            (true, _, true, _) => Some(Self::TopLeft),
+            (_, true, true, _) => Some(Self::TopRight),
+            (true, _, _, true) => Some(Self::BottomLeft),
+            (_, true, _, true) => Some(Self::BottomRight),
+            (true, _, _, _) => Some(Self::Left),
+            (_, true, _, _) => Some(Self::Right),
+            (_, _, true, _) => Some(Self::Maximize),
+            (_, _, _, true) => Some(Self::Bottom),
+            _ => None,
+        }
+    }
+
+    /// Geometry this zone occupies inside `area`.
+    ///
+    /// Geometria zajmowana przez strefę w `area`.
+    pub fn rect(self, area: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
+        let half_w = area.size.w / 2;
+        let half_h = area.size.h / 2;
+        let right_w = area.size.w - half_w;
+        let bottom_h = area.size.h - half_h;
+        let right_x = area.loc.x + half_w;
+        let bottom_y = area.loc.y + half_h;
+        match self {
+            Self::Maximize => area,
+            Self::Left => Rectangle::new(area.loc, Size::from((half_w, area.size.h))),
+            Self::Right => Rectangle::new(
+                Point::from((right_x, area.loc.y)),
+                Size::from((right_w, area.size.h)),
+            ),
+            Self::TopLeft => Rectangle::new(area.loc, Size::from((half_w, half_h))),
+            Self::TopRight => Rectangle::new(
+                Point::from((right_x, area.loc.y)),
+                Size::from((right_w, half_h)),
+            ),
+            Self::BottomLeft => Rectangle::new(
+                Point::from((area.loc.x, bottom_y)),
+                Size::from((half_w, bottom_h)),
+            ),
+            Self::BottomRight => Rectangle::new(
+                Point::from((right_x, bottom_y)),
+                Size::from((right_w, bottom_h)),
+            ),
+            Self::Bottom => Rectangle::new(
+                Point::from((area.loc.x, bottom_y)),
+                Size::from((area.size.w, bottom_h)),
+            ),
+        }
+    }
+}
+
+/// Snaps a window to a work-area edge or corner.
+///
+/// Przyciąga okno do krawędzi lub rogu strefy roboczej.
+pub fn snap_window_to_zone<B: Backend + 'static>(
     state: &mut SeleneState<B>,
     window: &WindowElement,
-    left: bool,
+    zone: SnapZone,
 ) {
+    if zone == SnapZone::Maximize {
+        maximize_window(state, window);
+        return;
+    }
     let Some(output) = state
         .space
         .outputs_for_element(window)
@@ -593,22 +894,283 @@ pub fn snap_window<B: Backend + 'static>(
     else {
         return;
     };
-    let half = Size::from((area.size.w / 2, area.size.h));
-    let location = if left {
-        area.loc
-    } else {
-        Point::from((area.loc.x + area.size.w - half.w, area.loc.y))
-    };
+    let target = zone.rect(area);
+    apply_geometry(state, window, target);
+}
 
+/// Floating size used when a maximized window is pulled off the title bar.
+///
+/// Match the sizes Luna applications request (roughly 1120 × 760), but never
+/// larger than the work area.
+///
+/// Pływający rozmiar używany przy odrywaniu zmaksymalizowanego okna z paska.
+/// Odpowiada rozmiarom, o które proszą aplikacje Luny (około 1120 × 760), ale
+/// nigdy nie przekracza strefy roboczej.
+pub fn floating_restore_size(area: Rectangle<i32, Logical>) -> Size<i32, Logical> {
+    const MAX_W: i32 = 1120;
+    const MAX_H: i32 = 760;
+    const MIN_W: i32 = 640;
+    const MIN_H: i32 = 480;
+    let width = ((area.size.w as f64 * 0.7).round() as i32)
+        .min(MAX_W)
+        .max(MIN_W.min(area.size.w))
+        .min(area.size.w)
+        .max(1);
+    let height = ((area.size.h as f64 * 0.7).round() as i32)
+        .min(MAX_H)
+        .max(MIN_H.min(area.size.h))
+        .min(area.size.h)
+        .max(1);
+    Size::from((width, height))
+}
+
+/// Places a restored window so the title bar stays under the pointer.
+///
+/// Keeps the grab point at the same horizontal fraction and the same distance
+/// from the top edge.
+///
+/// Ustawia przywrócone okno tak, żeby pasek tytułu został pod kursorem.
+/// Punkt chwytu zachowuje tę samą część szerokości i ten sam odstęp od góry.
+pub fn floating_restore_location(
+    geometry: Rectangle<i32, Logical>,
+    size: Size<i32, Logical>,
+    pointer: Point<f64, Logical>,
+) -> Point<i32, Logical> {
+    let rel_x = if geometry.size.w > 0 {
+        ((pointer.x - geometry.loc.x as f64) / geometry.size.w as f64).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let top_offset = (pointer.y - geometry.loc.y as f64).max(0.0);
+    Point::from((
+        (pointer.x - rel_x * size.w as f64).round() as i32,
+        (pointer.y - top_offset).round() as i32,
+    ))
+}
+
+/// Pulls a maximized window off the title bar into a floating size.
+///
+/// Returns the new location, or `None` when the window was not maximized.
+///
+/// Odrywa zmaksymalizowane okno z paska tytułu do rozmiaru pływającego.
+/// Zwraca nowe położenie albo `None`, gdy okno nie było zmaksymalizowane.
+pub fn restore_maximized_for_grab<B: Backend + 'static>(
+    state: &mut SeleneState<B>,
+    window: &WindowElement,
+    pointer: Point<f64, Logical>,
+) -> Option<Point<i32, Logical>> {
+    let toplevel = window.0.toplevel()?.clone();
+    if !window.is_maximized()
+        && !toplevel
+            .current_state()
+            .states
+            .contains(xdg_toplevel::State::Maximized)
+    {
+        return None;
+    }
+    let output = state
+        .space
+        .outputs_for_element(window)
+        .into_iter()
+        .next()
+        .or_else(|| state.space.outputs().next().cloned())?;
+    let area = output_work_area(state, &output).or_else(|| state.space.output_geometry(&output))?;
+    let size = window
+        .restore_geometry()
+        .map(|geometry| geometry.size)
+        .unwrap_or_else(|| floating_restore_size(area));
+    let geometry = state
+        .space
+        .element_geometry(window)
+        .unwrap_or_else(|| Rectangle::new(area.loc, area.size));
+    let location = floating_restore_location(geometry, size, pointer);
+    window.take_restore_geometry();
+    apply_geometry(state, window, Rectangle::new(location, size));
+    window.set_maximized(false);
+    Some(location)
+}
+
+/// Applies a floating geometry: unmaximizes, configures the client and maps.
+///
+/// Ustawia geometrię pływającą: zdejmuje maksymalizację, konfiguruje klienta
+/// i mapuje okno.
+fn apply_geometry<B: Backend + 'static>(
+    state: &mut SeleneState<B>,
+    window: &WindowElement,
+    rect: Rectangle<i32, Logical>,
+) {
     if let Some(toplevel) = window.0.toplevel().cloned() {
         toplevel.with_pending_state(|pending| {
             pending.states.unset(xdg_toplevel::State::Fullscreen);
             pending.states.unset(xdg_toplevel::State::Maximized);
-            pending.size = Some(half);
+            pending.size = Some(rect.size);
         });
         toplevel.send_pending_configure();
     }
-    state.space.map_element(window.clone(), location, true);
+    state.space.map_element(window.clone(), rect.loc, true);
+}
+
+/// Remembers the current floating geometry before maximizing/fullscreening.
+///
+/// Zapamiętuje bieżącą geometrię pływającą przed maksymalizacją/pełnym ekranem.
+pub fn remember_floating_geometry<B: Backend + 'static>(
+    state: &SeleneState<B>,
+    window: &WindowElement,
+) {
+    if let Some(location) = state.space.element_location(window) {
+        window.store_restore_geometry(Rectangle::new(location, window.geometry().size));
+    }
+}
+
+/// Restores a window to its remembered floating geometry and clears maximize.
+///
+/// Uses the geometry saved before maximizing; when there is none (e.g. the
+/// window started maximized) it falls back to a Luna-sized window centred in
+/// the work area. Always sends an explicit size, because many clients do not
+/// remember their pre-maximize size on their own.
+///
+/// Przywraca okno do zapamiętanej geometrii pływającej i zdejmuje maksymalizację.
+/// Gdy geometrii brak (np. okno wystartowało zmaksymalizowane), używa rozmiaru
+/// w stylu Luny wyśrodkowanego w strefie roboczej. Zawsze wysyła konkretny
+/// rozmiar, bo wiele klientów nie pamięta go samo.
+pub fn restore_floating<B: Backend + 'static>(
+    state: &mut SeleneState<B>,
+    window: &WindowElement,
+) -> bool {
+    let Some(toplevel) = window.0.toplevel().cloned() else {
+        return false;
+    };
+    let Some(output) = state
+        .space
+        .outputs_for_element(window)
+        .into_iter()
+        .next()
+        .or_else(|| state.space.outputs().next().cloned())
+    else {
+        return false;
+    };
+    let Some(area) =
+        output_work_area(state, &output).or_else(|| state.space.output_geometry(&output))
+    else {
+        return false;
+    };
+    let rect = window.take_restore_geometry().unwrap_or_else(|| {
+        let size = floating_restore_size(area);
+        Rectangle::new(
+            Point::from((
+                area.loc.x + (area.size.w - size.w).max(0) / 2,
+                area.loc.y + (area.size.h - size.h).max(0) / 2,
+            )),
+            size,
+        )
+    });
+
+    toplevel.with_pending_state(|pending| {
+        pending.states.unset(xdg_toplevel::State::Maximized);
+        pending.states.unset(xdg_toplevel::State::Fullscreen);
+        pending.size = Some(rect.size);
+        pending.fullscreen_output.take();
+    });
+    clear_fullscreen_marker(state, toplevel.wl_surface());
+    toplevel.send_pending_configure();
+    state.space.map_element(window.clone(), rect.loc, true);
+    window.set_maximized(false);
+    true
+}
+
+/// Tiles every visible window on `output` into an even grid.
+///
+/// `drop` names the dragged window and the edge it was dropped on: it is moved
+/// to the start of the grid (left edges) or the end (right/bottom edges), so it
+/// lands on the side the user aimed at. Returns `false` when fewer than two
+/// windows are available, in which case the caller should snap normally.
+///
+/// Kafelkuje wszystkie widoczne okna na `output` w równą siatkę. `drop` wskazuje
+/// przeciągane okno i krawędź upuszczenia: trafia na początek siatki (lewe
+/// krawędzie) albo na koniec (prawe/dolna), czyli po stronie, w którą celował
+/// użytkownik. Zwraca `false`, gdy są mniej niż dwa okna — wtedy wołający powinien
+/// użyć zwykłego przyciągania.
+pub fn tile_output<B: Backend + 'static>(
+    state: &mut SeleneState<B>,
+    output: &Output,
+    drop: Option<(WindowId, SnapZone)>,
+) -> bool {
+    let Some(area) =
+        output_work_area(state, output).or_else(|| state.space.output_geometry(output))
+    else {
+        return false;
+    };
+    let mut windows: Vec<WindowElement> = state
+        .space
+        .elements_for_output(output)
+        .filter(|window| !is_fullscreen(window))
+        .cloned()
+        .collect();
+    windows.retain(WindowElement::alive);
+    let count = windows.len();
+    if count < 2 {
+        return false;
+    }
+
+    if let Some((id, zone)) = drop {
+        if let Some(index) = windows.iter().position(|window| window.id() == Some(id)) {
+            let window = windows.remove(index);
+            let insert = if matches!(
+                zone,
+                SnapZone::Left | SnapZone::TopLeft | SnapZone::BottomLeft
+            ) {
+                0
+            } else {
+                windows.len()
+            };
+            windows.insert(insert, window);
+        }
+    }
+
+    let cols = (count as f64).sqrt().ceil() as i32;
+    let cols = cols.max(1);
+    let rows = ((count as i32) + cols - 1) / cols;
+    let cell_w = area.size.w / cols;
+    let cell_h = area.size.h / rows;
+
+    for (index, window) in windows.iter().enumerate() {
+        let col = index as i32 % cols;
+        let row = index as i32 / cols;
+        let x = area.loc.x + col * cell_w;
+        let y = area.loc.y + row * cell_h;
+        let width = if col == cols - 1 {
+            area.loc.x + area.size.w - x
+        } else {
+            cell_w
+        };
+        let height = if row == rows - 1 {
+            area.loc.y + area.size.h - y
+        } else {
+            cell_h
+        };
+        apply_geometry(
+            state,
+            window,
+            Rectangle::new(Point::from((x, y)), Size::from((width, height))),
+        );
+    }
+    true
+}
+
+/// Snaps a window to the left or right half of the output work area.
+///
+/// Przyciąga okno do lewej lub prawej połowy strefy roboczej.
+pub fn snap_window<B: Backend + 'static>(
+    state: &mut SeleneState<B>,
+    window: &WindowElement,
+    left: bool,
+) {
+    let zone = if left {
+        SnapZone::Left
+    } else {
+        SnapZone::Right
+    };
+    snap_window_to_zone(state, window, zone);
 }
 
 /// Cycles focus within the active output (Super+Tab / Alt+Tab).
@@ -848,7 +1410,10 @@ pub fn window_info<B: Backend + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::clamp_location_to_areas;
+    use super::{
+        centered_location, clamp_location_to_areas, floating_restore_location,
+        floating_restore_size, SnapZone,
+    };
     use smithay::utils::{Logical, Point, Rectangle, Size};
 
     fn area(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
@@ -858,6 +1423,28 @@ mod tests {
     /// Primary screen with a 40 px top panel, plus a shorter secondary screen.
     fn two_screens() -> Vec<Rectangle<i32, Logical>> {
         vec![area(0, 40, 1920, 1040), area(1920, 0, 1600, 900)]
+    }
+
+    #[test]
+    fn larger_window_is_centred_with_its_bottom_inside_the_work_area() {
+        // Regression test for windows placed before the first commit: the
+        // fallback size was small, but with the real size the window must still
+        // fit wholly in the work area.
+        //
+        // Test regresyjny dla okien centrowanych przed pierwszym commitem:
+        // po ustaleniu prawdziwego rozmiaru okno nadal mieści się w strefie.
+        let work = area(0, 40, 1920, 1040);
+        let location = centered_location(work, Size::from((1200, 900)), 0);
+        assert_eq!(location, Point::from((360, 110)));
+        assert!(location.y + 900 <= work.loc.y + work.size.h);
+    }
+
+    #[test]
+    fn cascade_does_not_push_a_window_off_screen() {
+        let work = area(0, 40, 1920, 1040);
+        let location = centered_location(work, Size::from((1200, 900)), 7 * 32);
+        assert!(location.x + 1200 <= work.loc.x + work.size.w);
+        assert!(location.y + 900 <= work.loc.y + work.size.h);
     }
 
     #[test]
@@ -920,5 +1507,76 @@ mod tests {
         let location = Point::from((123, 456));
         let clamped = clamp_location_to_areas(location, Size::from((10, 10)), &[]);
         assert_eq!(clamped, location);
+    }
+
+    #[test]
+    fn pointer_picks_sides_corners_and_maximize() {
+        let screen = area(0, 40, 1920, 1040);
+        assert_eq!(
+            SnapZone::from_pointer(screen, Point::from((800.0, 600.0))),
+            None
+        );
+        assert_eq!(
+            SnapZone::from_pointer(screen, Point::from((5.0, 600.0))),
+            Some(SnapZone::Left)
+        );
+        assert_eq!(
+            SnapZone::from_pointer(screen, Point::from((1910.0, 600.0))),
+            Some(SnapZone::Right)
+        );
+        assert_eq!(
+            SnapZone::from_pointer(screen, Point::from((800.0, 45.0))),
+            Some(SnapZone::Maximize)
+        );
+        assert_eq!(
+            SnapZone::from_pointer(screen, Point::from((5.0, 50.0))),
+            Some(SnapZone::TopLeft)
+        );
+        assert_eq!(
+            SnapZone::from_pointer(screen, Point::from((1910.0, 50.0))),
+            Some(SnapZone::TopRight)
+        );
+        assert_eq!(
+            SnapZone::from_pointer(screen, Point::from((5.0, 1070.0))),
+            Some(SnapZone::BottomLeft)
+        );
+        assert_eq!(
+            SnapZone::from_pointer(screen, Point::from((1910.0, 1070.0))),
+            Some(SnapZone::BottomRight)
+        );
+        assert_eq!(
+            SnapZone::from_pointer(screen, Point::from((800.0, 1070.0))),
+            Some(SnapZone::Bottom)
+        );
+    }
+
+    #[test]
+    fn snap_rects_split_the_work_area() {
+        let screen = area(0, 0, 1000, 800);
+        assert_eq!(SnapZone::Left.rect(screen), area(0, 0, 500, 800));
+        assert_eq!(SnapZone::Right.rect(screen), area(500, 0, 500, 800));
+        assert_eq!(SnapZone::TopLeft.rect(screen), area(0, 0, 500, 400));
+        assert_eq!(SnapZone::BottomRight.rect(screen), area(500, 400, 500, 400));
+        assert_eq!(SnapZone::Bottom.rect(screen), area(0, 400, 1000, 400));
+        assert_eq!(SnapZone::Maximize.rect(screen), screen);
+    }
+
+    #[test]
+    fn floating_restore_matches_luna_apps_and_fits_small_screens() {
+        let size = floating_restore_size(area(0, 40, 1920, 1040));
+        assert_eq!(size, Size::from((1120, 728)));
+        let small = floating_restore_size(area(0, 0, 800, 600));
+        assert!(small.w <= 800 && small.h <= 600);
+    }
+
+    #[test]
+    fn floating_restore_keeps_the_grab_point_under_the_pointer() {
+        let geometry = area(0, 40, 1920, 1040);
+        let size = Size::from((1120, 728));
+        let location = floating_restore_location(geometry, size, Point::from((960.0, 60.0)));
+        // Centre of the old title bar maps to the centre of the new one.
+        assert_eq!(location.x, 400);
+        // The same 20 px below the top edge stays under the pointer.
+        assert_eq!(location.y, 40);
     }
 }

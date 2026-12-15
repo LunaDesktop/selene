@@ -11,6 +11,7 @@
 use std::{
     collections::HashMap,
     env,
+    os::unix::fs::MetadataExt,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -70,8 +71,12 @@ use smithay::{
         socket::ListeningSocketSource,
         viewporter::ViewporterState,
         xdg_activation::XdgActivationState,
-        xdg_foreign::XdgForeignState,
     },
+};
+#[cfg(feature = "xwayland")]
+use smithay::{
+    wayland::{xwayland_keyboard_grab::XWaylandKeyboardGrabState, xwayland_shell},
+    xwayland::{X11Wm, XWayland, XWaylandEvent},
 };
 use tracing::{info, warn};
 
@@ -235,20 +240,29 @@ fn find_in_path(binary: &str) -> Option<String> {
 }
 
 pub fn default_ipc_path() -> PathBuf {
-    let runtime = env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
-    runtime.join("selene.sock")
+    // Tylko prywatny runtime użytkownika; bez fallbacku `/tmp`.
+    private_runtime_dir()
+        .map(|dir| dir.join("selene.sock"))
+        .unwrap_or_else(|| PathBuf::from("/nonexistent/selene.sock"))
+}
+
+fn private_runtime_dir() -> Option<PathBuf> {
+    let uid = std::fs::metadata("/proc/self").ok()?.uid();
+    let dir = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)?;
+    libluna_core::runtime::is_private_dir_owned_by(&dir, uid).then_some(dir)
 }
 
 /// Where `luna-wayland` / `luna-outputs` markers go.
 ///
 /// Defaults to `XDG_RUNTIME_DIR`. `SELENE_MARKER_DIR` is mainly for nested
-/// tests so they don't overwrite the markers of the live session.
-fn marker_dir() -> Option<PathBuf> {
-    env::var_os("SELENE_MARKER_DIR")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from))
+/// tests so they don't overwrite the markers of the live session; it must also
+/// be a private directory of the current user.
+pub(crate) fn marker_dir() -> Option<PathBuf> {
+    if let Some(dir) = env::var_os("SELENE_MARKER_DIR").map(PathBuf::from) {
+        let uid = std::fs::metadata("/proc/self").ok()?.uid();
+        return libluna_core::runtime::is_private_dir_owned_by(&dir, uid).then_some(dir);
+    }
+    private_runtime_dir()
 }
 
 #[derive(Debug, Default)]
@@ -313,6 +327,21 @@ fn single_line(value: &str) -> String {
     value.replace(['\t', '\n', '\r'], " ").trim().to_owned()
 }
 
+/// What to do with the region chosen interactively.
+///
+/// Co zrobić z obszarem wybranym interaktywnie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegionIntent {
+    /// Save the region as a PNG screenshot.
+    ///
+    /// Zapisz obszar jako zrzut PNG.
+    Screenshot,
+    /// Start recording the region (optionally with audio).
+    ///
+    /// Zacznij nagrywać obszar (opcjonalnie z audio).
+    Record { audio: bool },
+}
+
 /// Interactive region selection in progress.
 ///
 /// Trwające interaktywne zaznaczanie obszaru.
@@ -321,6 +350,10 @@ pub struct RegionSelect {
     pub output: Output,
     pub start: Option<Point<f64, Logical>>,
     pub current: Option<Point<f64, Logical>>,
+    /// What happens when the selection is confirmed.
+    ///
+    /// Co się dzieje po zatwierdzeniu zaznaczenia.
+    pub intent: RegionIntent,
 }
 
 /// State shared by backends and handlers.
@@ -354,10 +387,11 @@ pub struct SeleneState<BackendData: Backend + 'static> {
     pub xdg_shell_state: XdgShellState,
     pub presentation_state: PresentationState,
     pub fractional_scale_manager_state: FractionalScaleManagerState,
-    pub xdg_foreign_state: XdgForeignState,
     pub single_pixel_buffer_state: SinglePixelBufferState,
     pub fifo_manager_state: FifoManagerState,
     pub commit_timing_manager_state: CommitTimingManagerState,
+    #[cfg(feature = "xwayland")]
+    pub xwayland_shell_state: xwayland_shell::XWaylandShellState,
     pub foreign_toplevel: crate::handlers::foreign_toplevel::ForeignToplevelState,
     pub workspace_protocol: WorkspaceProtocol,
 
@@ -378,6 +412,16 @@ pub struct SeleneState<BackendData: Backend + 'static> {
     pub clock: Clock<Monotonic>,
     pub pointer: PointerHandle<SeleneState<BackendData>>,
     pub cursor_position_hint: Option<(WlSurface, Point<f64, Logical>)>,
+    /// Running X11 window manager (set once XWayland is ready).
+    ///
+    /// Działający menedżer okien X11 (ustawiany, gdy XWayland będzie gotowy).
+    #[cfg(feature = "xwayland")]
+    pub xwm: Option<X11Wm>,
+    /// X11 display number (`DISPLAY=:N`), also mirrored to `luna-display`.
+    ///
+    /// Numer ekranu X11, zapisywany też w pliku `luna-display`.
+    #[cfg(feature = "xwayland")]
+    pub xdisplay: Option<u32>,
 
     // Konfiguracja i rejestr okien.
     pub config: SeleneConfig,
@@ -395,6 +439,15 @@ pub struct SeleneState<BackendData: Backend + 'static> {
     ///
     /// Ostatnia pozycja okien ukrytych na innej przestrzeni.
     pub offscreen_locations: HashMap<WindowId, Point<i32, Logical>>,
+    /// New windows waiting for the first commit that carries their real size.
+    ///
+    /// `new_toplevel` runs before the client's first commit, so placement sees
+    /// a 0×0 geometry and falls back to a fixed size. Once the real size is
+    /// known we recenter from that fallback position.
+    ///
+    /// Nowe okna czekające na pierwszy commit z prawdziwym rozmiarem. Dopóki go
+    /// nie znamy, okno jest wycentrowane z rozmiarem zapasowym.
+    pub pending_initial_placement: HashMap<WindowId, Point<i32, Logical>>,
     /// Live workspace layout (`~/.config/luna/workspaces.conf`).
     ///
     /// Bieżący układ przestrzeni roboczych.
@@ -416,6 +469,14 @@ pub struct SeleneState<BackendData: Backend + 'static> {
     /// Oczekujące zrzuty, po jednym zadaniu na wyjście (opcjonalnie przycięte
     /// do zaznaczonego obszaru).
     pub screenshot_jobs: Vec<ScreenshotJob>,
+    /// Pending `zwlr_screencopy_v1` copies, one per client request.
+    ///
+    /// Oczekujące kopie `zwlr_screencopy_v1`, po jednej na żądanie klienta.
+    pub screencopy: crate::handlers::screencopy::ScreencopyState,
+    /// Running screen recording, if any (`record start` / the REC tile).
+    ///
+    /// Trwające nagrywanie ekranu, jeśli jest (polecenie `record` / kafelek REC).
+    pub recording: Option<crate::record::Recorder>,
     /// Pending window-preview render for the taskbar hover card.
     ///
     /// Oczekujące renderowanie podglądu okna dla karty nad paskiem zadań.
@@ -428,6 +489,10 @@ pub struct SeleneState<BackendData: Backend + 'static> {
     ///
     /// Okno, które miało focus przed przejęciem go przez launcher.
     pub launcher_prev_focus: Option<WindowId>,
+    /// Whether the shell's launcher is currently open.
+    ///
+    /// Czy launcher powłoki jest aktualnie otwarty.
+    pub launcher_open: bool,
     /// Last window that received keyboard focus, even if a layer has it now.
     ///
     /// Ostatnie okno z focusem klawiatury, nawet jeśli teraz ma go warstwa.
@@ -445,6 +510,10 @@ pub struct SeleneState<BackendData: Backend + 'static> {
     /// Ostatnia pozycja kursora w globalnych pikselach logicznych, używana przez
     /// timer opóźnienia gorącego rogu.
     pub pointer_location: Option<Point<i32, Logical>>,
+    /// Highlighted snap target while a window is dragged to an edge or corner.
+    ///
+    /// Podświetlony cel przyciągania, gdy okno jest przeciągane do krawędzi lub rogu.
+    pub snap_preview: Option<Rectangle<i32, Logical>>,
     /// Cooldown after opening the switcher, so it cannot fire in a rapid loop.
     ///
     /// Cooldown po otwarciu przełącznika, żeby nie odpalał się w szybkiej pętli.
@@ -491,10 +560,9 @@ impl<BackendData: Backend + 'static> SeleneState<BackendData> {
                     //
                     // Bezpieczeństwo: display żyje co najmniej tak długo jak źródło.
                     unsafe {
-                        display
-                            .get_mut()
-                            .dispatch_clients(data)
-                            .expect("błąd dyspozycji klientów");
+                        if let Err(err) = display.get_mut().dispatch_clients(data) {
+                            tracing::warn!(?err, "błąd dyspozycji klientów Waylanda");
+                        }
                     }
                     Ok(PostAction::Continue)
                 },
@@ -503,11 +571,22 @@ impl<BackendData: Backend + 'static> SeleneState<BackendData> {
 
         let compositor_state = CompositorState::new::<Self>(&dh);
         let data_device_state = DataDeviceState::new::<Self>(&dh);
-        let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
+        // Wrażliwe protokoły tylko dla zaufanych klientów (powłoka, blokada,
+        // greeter, portale). Niezaufana aplikacja nie zobaczy ich w rejestrze.
+        let layer_shell_state = {
+            let filter_dh = dh.clone();
+            WlrLayerShellState::new_with_filter::<Self, _>(&dh, move |client| {
+                crate::trust::trusted_layer_client(client, &filter_dh)
+            })
+        };
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
         let primary_selection_state = PrimarySelectionState::new::<Self>(&dh);
-        let data_control_state =
-            DataControlState::new::<Self, _>(&dh, Some(&primary_selection_state), |_| true);
+        let data_control_state = {
+            let filter_dh = dh.clone();
+            DataControlState::new::<Self, _>(&dh, Some(&primary_selection_state), move |client| {
+                crate::trust::trusted_client(client, &filter_dh)
+            })
+        };
         let mut seat_state = SeatState::new();
         let shm_state = ShmState::new::<Self>(&dh, vec![]);
         let viewporter_state = ViewporterState::new::<Self>(&dh);
@@ -516,18 +595,22 @@ impl<BackendData: Backend + 'static> SeleneState<BackendData> {
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let presentation_state = PresentationState::new::<Self>(&dh, clock.id() as u32);
         let fractional_scale_manager_state = FractionalScaleManagerState::new::<Self>(&dh);
-        let xdg_foreign_state = XdgForeignState::new::<Self>(&dh);
         let single_pixel_buffer_state = SinglePixelBufferState::new::<Self>(&dh);
         let fifo_manager_state = FifoManagerState::new::<Self>(&dh);
         let commit_timing_manager_state = CommitTimingManagerState::new::<Self>(&dh);
         let foreign_toplevel =
             crate::handlers::foreign_toplevel::ForeignToplevelState::new::<Self>(&dh);
+        let screencopy = crate::handlers::screencopy::ScreencopyState::new::<Self>(&dh);
         let workspace_protocol = WorkspaceProtocol::new::<Self>(&dh);
         PointerConstraintsState::new::<Self>(&dh);
         if BackendData::HAS_RELATIVE_MOTION {
             RelativePointerManagerState::new::<Self>(&dh);
         }
         let keyboard_shortcuts_inhibit_state = KeyboardShortcutsInhibitState::new::<Self>(&dh);
+        #[cfg(feature = "xwayland")]
+        let xwayland_shell_state = xwayland_shell::XWaylandShellState::new::<Self>(&dh);
+        #[cfg(feature = "xwayland")]
+        XWaylandKeyboardGrabState::new::<Self>(&dh);
 
         let seat_name = backend_data.seat_name();
         let mut seat = seat_state.new_wl_seat(&dh, seat_name.clone());
@@ -565,10 +648,11 @@ impl<BackendData: Backend + 'static> SeleneState<BackendData> {
             xdg_shell_state,
             presentation_state,
             fractional_scale_manager_state,
-            xdg_foreign_state,
             single_pixel_buffer_state,
             fifo_manager_state,
             commit_timing_manager_state,
+            #[cfg(feature = "xwayland")]
+            xwayland_shell_state,
             foreign_toplevel,
             workspace_protocol,
             dnd_icon: None,
@@ -580,25 +664,34 @@ impl<BackendData: Backend + 'static> SeleneState<BackendData> {
             clock,
             pointer,
             cursor_position_hint: None,
+            #[cfg(feature = "xwayland")]
+            xwm: None,
+            #[cfg(feature = "xwayland")]
+            xdisplay: None,
             config,
             next_window_id: 1,
             focused_window: None,
             windows: HashMap::new(),
             window_workspaces: HashMap::new(),
             offscreen_locations: HashMap::new(),
+            pending_initial_placement: HashMap::new(),
             workspace_layout,
             current_workspace: 0,
             ipc_path,
             control_path,
             overview: None,
             screenshot_jobs: Vec::new(),
+            recording: None,
+            screencopy,
             preview_jobs: Vec::new(),
             region_select: None,
             launcher_prev_focus: None,
+            launcher_open: false,
             last_window_focus: None,
             corner_armed: None,
             corner_timer: None,
             pointer_location: None,
+            snap_preview: None,
             switcher_cooldown_until: None,
         };
         state.write_session_markers();
@@ -613,6 +706,106 @@ impl<BackendData: Backend + 'static> SeleneState<BackendData> {
     ///
     /// `luna-session` czyta te pliki zamiast zgadywać nazwę gniazda
     /// i liczbę monitorów.
+    /// Starts XWayland and the X11 window manager.
+    ///
+    /// Aplikacje X11 (m.in. Steam i gry) potrzebują serwera X. Selene ogłasza
+    /// `xwayland_shell_v1`, uruchamia Xwayland, a po gotowości zapisuje numer
+    /// ekranu w `$XDG_RUNTIME_DIR/luna-display` — `luna-session` czyta ten plik
+    /// i ustawia `DISPLAY` dla całej sesji.
+    #[cfg(feature = "xwayland")]
+    pub fn start_xwayland(&mut self) {
+        use smithay::wayland::compositor::CompositorHandler;
+        use std::process::Stdio;
+
+        if std::env::var_os("SELENE_NO_XWAYLAND").is_some() {
+            info!("XWayland wyłączony przez SELENE_NO_XWAYLAND");
+            return;
+        }
+
+        let runtime = marker_dir();
+        if let Some(runtime) = runtime.as_ref() {
+            // Marker z poprzedniej sesji wskazywałby na martwy ekran.
+            let _ = std::fs::remove_file(runtime.join("luna-display"));
+        }
+
+        let stderr = runtime
+            .as_ref()
+            .and_then(|runtime| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(runtime.join("luna-xwayland.log"))
+                    .ok()
+            })
+            .map(Stdio::from)
+            .unwrap_or_else(Stdio::null);
+
+        let (xwayland, client) = match XWayland::spawn(
+            &self.display_handle,
+            None,
+            std::iter::empty::<(String, String)>(),
+            true,
+            Stdio::null(),
+            stderr,
+            |_| (),
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                warn!(?err, "nie można uruchomić Xwaylanda");
+                return;
+            }
+        };
+
+        let ret = self
+            .handle
+            .insert_source(xwayland, move |event, _, data| match event {
+                XWaylandEvent::Ready {
+                    x11_socket,
+                    display_number,
+                } => {
+                    // X11 nie zna skalowania ułamkowego; 1.0 jest bezpiecznym
+                    // punktem startowym.
+                    data.client_compositor_state(&client).set_client_scale(1.0);
+                    match X11Wm::start_wm(data.handle.clone(), x11_socket, client.clone()) {
+                        Ok(wm) => {
+                            data.xwm = Some(wm);
+                            data.xdisplay = Some(display_number);
+                            // Dzieci uruchamiane przez Selene (np. terminal ze
+                            // skrótu Super+Enter) mają dziedziczyć DISPLAY.
+                            std::env::set_var("DISPLAY", format!(":{display_number}"));
+                            if let Some(runtime) = marker_dir() {
+                                let _ = std::fs::write(
+                                    runtime.join("luna-display"),
+                                    format!("{display_number}\n"),
+                                );
+                            }
+                            // Tylko prawdziwa sesja publikuje DISPLAY globalnie;
+                            // testy zagnieżdżone (SELENE_MARKER_DIR) nie mogą
+                            // podmieniać środowiska żywej sesji.
+                            if std::env::var_os("SELENE_MARKER_DIR").is_none() {
+                                publish_display_env(display_number);
+                            }
+                            info!(display = display_number, "XWayland gotowy");
+                        }
+                        Err(err) => {
+                            warn!(?err, "nie można uruchomić menedżera okien X11");
+                        }
+                    }
+                }
+                XWaylandEvent::Error => {
+                    warn!("XWayland zakończył się podczas startu");
+                    if let Some(runtime) = marker_dir() {
+                        let _ = std::fs::remove_file(runtime.join("luna-display"));
+                    }
+                }
+            });
+
+        if let Err(err) = ret {
+            warn!(?err, "nie można dodać Xwaylanda do pętli zdarzeń");
+        }
+    }
+
     pub fn write_session_markers(&self) {
         let Some(runtime) = marker_dir() else {
             return;
@@ -641,6 +834,14 @@ impl<BackendData: Backend + 'static> SeleneState<BackendData> {
         let Some(runtime) = marker_dir() else {
             return;
         };
+        // Smithay trzyma odświeżanie w mHz, a Ustawienia i `displays.conf` w Hz.
+        //
+        // Smithay stores refresh in millihertz; Settings and `displays.conf` use Hz.
+        let hz = |refresh: i32| {
+            ((refresh as f64 / 1000.0)
+                .round()
+                .clamp(0.0, u16::MAX as f64)) as u16
+        };
         let mut text = String::from("# luna-monitors: nazwa|szer|wys|hz|x|y|skala|tryby\n");
         for output in self.space.outputs() {
             let Some(mode) = output.current_mode() else {
@@ -659,7 +860,7 @@ impl<BackendData: Backend + 'static> SeleneState<BackendData> {
                     libluna_core::OutputMode::new(
                         mode.size.w.clamp(1, u16::MAX as i32) as u16,
                         mode.size.h.clamp(1, u16::MAX as i32) as u16,
-                        mode.refresh.clamp(0, u16::MAX as i32) as u16,
+                        hz(mode.refresh),
                     )
                     .config_value()
                 })
@@ -669,7 +870,7 @@ impl<BackendData: Backend + 'static> SeleneState<BackendData> {
                 output.name(),
                 mode.size.w,
                 mode.size.h,
-                mode.refresh,
+                hz(mode.refresh),
                 x,
                 y,
                 scale,
@@ -790,6 +991,8 @@ impl<BackendData: Backend + 'static> SeleneState<BackendData> {
         let live: Vec<WindowId> = self.windows.keys().copied().collect();
         self.window_workspaces.retain(|id, _| live.contains(id));
         self.offscreen_locations.retain(|id, _| live.contains(id));
+        self.pending_initial_placement
+            .retain(|id, _| live.contains(id));
 
         let mut clients: HashMap<ClientId, smithay::reexports::wayland_server::Client> =
             HashMap::new();
@@ -1055,8 +1258,28 @@ impl<BackendData: Backend + 'static> Drop for SeleneState<BackendData> {
         if let Some(runtime) = marker_dir() {
             let _ = std::fs::remove_file(runtime.join("luna-wayland"));
             let _ = std::fs::remove_file(runtime.join("luna-outputs"));
+            #[cfg(feature = "xwayland")]
+            let _ = std::fs::remove_file(runtime.join("luna-display"));
         }
     }
+}
+
+#[cfg(feature = "xwayland")]
+fn publish_display_env(display: u32) {
+    // Flatpak (m.in. Steam) sprawdza `DISPLAY` zarówno w środowisku aktywacji
+    // D-Bus, jak i w `systemd --user`. Robimy to tutaj, bo Selene wie dokładnie,
+    // kiedy Xwayland jest gotowy — sesja nie musi zgadywać ani czekać.
+    let display_var = format!("DISPLAY=:{display}");
+    let _ = std::process::Command::new("dbus-update-activation-environment")
+        .args(["--systemd", &display_var])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let _ = std::process::Command::new("systemctl")
+        .args(["--user", "import-environment", "DISPLAY"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
 }
 
 pub fn update_primary_scanout_output(
@@ -1172,6 +1395,20 @@ pub trait Backend {
     /// sterowany uszkodzeniami trzeba o to poprosić — inaczej bezczynne
     /// wyjście nigdy nie przetworzy zadania.
     fn request_repaint(&mut self, _output: &Output) {}
+    /// Applies a new mode to `output` and returns the mode that was actually set.
+    ///
+    /// Only the DRM backend can change a physical mode; nested backends return
+    /// `None`, so Settings can report that the change was saved for the next login.
+    ///
+    /// Ustawia nowy tryb wyjścia i zwraca tryb faktycznie zastosowany. Tylko
+    /// backend DRM potrafi zmienić tryb fizyczny; zagnieżdżony zwraca `None`.
+    fn set_output_mode(
+        &mut self,
+        _output: &Output,
+        _mode: Option<smithay::output::Mode>,
+    ) -> Option<smithay::output::Mode> {
+        None
+    }
     fn early_import(&mut self, surface: &WlSurface);
     fn update_led_state(&mut self, led_state: LedState);
 }

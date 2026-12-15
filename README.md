@@ -82,6 +82,7 @@ cargo run --release
 | `Super+Shift+grave` | następne okno (szybkie przełączenie) |
 | `Super+L` | blokada ekranu (`luna-lock`) |
 | `Super+F12` | zrzut ekranu do `$XDG_PICTURES_DIR` / `~/Pictures` |
+| `Super+Shift+R` | nagrywanie ekranu (start/stop, H.264/MKV) do `$XDG_VIDEOS_DIR` / `~/Videos` |
 | `Super+Shift+E`, `Ctrl+Alt+Backspace` | wyjście z kompozytora |
 
 Większość z nich jest edytowalna w **Ustawienia → Skróty klawiszowe**

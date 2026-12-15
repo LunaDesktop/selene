@@ -90,6 +90,36 @@ impl<BackendData: Backend> ServerDndGrabHandler for SeleneState<BackendData> {
 
 impl<BackendData: Backend> SelectionHandler for SeleneState<BackendData> {
     type SelectionUserData = ();
+
+    #[cfg(feature = "xwayland")]
+    fn new_selection(
+        &mut self,
+        ty: smithay::wayland::selection::SelectionTarget,
+        source: Option<smithay::wayland::selection::SelectionSource>,
+        _seat: Seat<Self>,
+    ) {
+        if let Some(xwm) = self.xwm.as_mut() {
+            if let Err(err) = xwm.new_selection(ty, source.map(|source| source.mime_types())) {
+                tracing::warn!(?err, ?ty, "nie można ustawić schowka X11 z Waylanda");
+            }
+        }
+    }
+
+    #[cfg(feature = "xwayland")]
+    fn send_selection(
+        &mut self,
+        ty: smithay::wayland::selection::SelectionTarget,
+        mime_type: String,
+        fd: OwnedFd,
+        _seat: Seat<Self>,
+        _user_data: &(),
+    ) {
+        if let Some(xwm) = self.xwm.as_mut() {
+            if let Err(err) = xwm.send_selection(ty, mime_type, fd, self.handle.clone()) {
+                tracing::warn!(?err, "nie można przekazać schowka do X11");
+            }
+        }
+    }
 }
 
 impl<BackendData: Backend> PrimarySelectionHandler for SeleneState<BackendData> {
@@ -129,6 +159,18 @@ impl<BackendData: Backend> SeatHandler for SeleneState<BackendData> {
         });
         if self.focused_window.is_some() {
             self.last_window_focus = self.focused_window;
+        }
+        // Keep the inactive-window dimming in sync with keyboard focus. Doing it
+        // here covers every focus path (clicks, shortcuts, layers taking focus).
+        //
+        // Utrzymujemy przyciemnienie nieaktywnych okien zgodnie z focusem.
+        // Tutaj obejmuje to każdą ścieżkę (kliknięcia, skróty, warstwy).
+        for window in self.windows.values() {
+            window.set_active(window.id() == self.focused_window);
+            #[cfg(feature = "xwayland")]
+            if let Some(surface) = window.0.x11_surface() {
+                let _ = surface.set_activated(window.id() == self.focused_window);
+            }
         }
         tracing::debug!(focused = ?self.focused_window, "focus bookkeeping");
         self.foreign_toplevel

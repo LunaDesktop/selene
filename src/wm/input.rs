@@ -49,9 +49,10 @@ use crate::{
         },
         keybinds::KeyAction,
         overview,
+        ssd::HEADER_BAR_HEIGHT,
         window_manager::{
             active_output, close_window, cycle_focus, focus_window, maximize_window,
-            restore_window, snap_window, toggle_fullscreen,
+            restore_maximized_for_grab, restore_window, snap_window, toggle_fullscreen,
         },
         FullscreenSurface, SurfaceData,
     },
@@ -116,6 +117,10 @@ impl<BackendData: Backend> SeleneState<BackendData> {
                 process.args(words);
                 if let Some(socket) = self.socket_name.clone() {
                     process.env("WAYLAND_DISPLAY", socket);
+                }
+                #[cfg(feature = "xwayland")]
+                if let Some(display) = self.xdisplay {
+                    process.env("DISPLAY", format!(":{display}"));
                 }
                 if let Err(err) = process.spawn() {
                     error!(command, %err, "nie można uruchomić terminala");
@@ -190,6 +195,13 @@ impl<BackendData: Backend> SeleneState<BackendData> {
             // Skrót zrzutu otwiera menu powłoki (aktywny ekran, wykryte ekrany,
             // wszystkie ekrany, wycinek) zamiast robić zrzut od razu.
             KeyAction::Screenshot => self.shell_command("screenshot-menu"),
+            // PrintScreen robi zrzut od razu — menu wymagałoby kliknięcia,
+            // a to potrafi schować otwarte popupy/panelu pod kursorem.
+            KeyAction::ScreenshotNow => self.request_screenshot(),
+            // Recording is a toggle: one shortcut starts, the next stops.
+            //
+            // Nagrywanie jest przełącznikiem: skrót startuje, następny zatrzymuje.
+            KeyAction::ToggleRecord => self.toggle_recording(false),
         }
     }
 
@@ -441,6 +453,7 @@ impl<BackendData: Backend> SeleneState<BackendData> {
             output: output.clone(),
             start: None,
             current: None,
+            intent: crate::state::RegionIntent::Screenshot,
         });
         self.backend_data.reset_buffers(&output);
         self.backend_data.request_repaint(&output);
@@ -514,7 +527,14 @@ impl<BackendData: Backend> SeleneState<BackendData> {
                 ((max_y - min_y) * scale).round().max(1.0) as i32,
             )),
         );
-        self.queue_screenshot(&sel.output, Some(crop));
+        match sel.intent {
+            crate::state::RegionIntent::Screenshot => {
+                self.queue_screenshot(&sel.output, Some(crop))
+            }
+            crate::state::RegionIntent::Record { audio } => {
+                self.start_recording(sel.output.clone(), Some(crop), audio);
+            }
+        }
     }
 
     /// Sends a single line to the Luna shell (`luna-shell.sock`), best-effort.
@@ -607,6 +627,29 @@ impl<BackendData: Backend> SeleneState<BackendData> {
         let keybinds = self.config.keybinds.clone();
         let region_active = self.region_select.is_some();
         let keyboard = self.seat.get_keyboard().unwrap();
+
+        // Skróty bezpieczeństwa (blokada sesji i awaryjne wyjście) działają
+        // nawet gdy warstwa `exclusive` (np. ekran blokady) przechwyciła
+        // klawiaturę. Dzięki temu nie da się „zablokować” użytkownika w
+        // powierzchni, która nie obsługuje wyjścia.
+        if state == KeyState::Pressed {
+            let modifiers = keyboard.modifier_state();
+            let keysym = keyboard.with_xkb_state(self, |context| {
+                let xkb = context.xkb().lock().unwrap();
+                // SAFETY: `xkb` jest zablokowany na czas odczytu, a wskaźnik
+                // stanu należy do keymapy żyjącej tak długo jak klawiatura.
+                // Odczytujemy tylko jeden keysym, bez mutacji.
+                unsafe { xkb.state() }.key_get_one_sym(keycode)
+            });
+            if let Some(action) = crate::wm::shortcuts::action(&modifiers, keysym) {
+                if matches!(action, KeyAction::Lock) {
+                    return action;
+                }
+            }
+            if keybinds.action(&modifiers, keysym) == Some(KeyAction::Quit) {
+                return KeyAction::Quit;
+            }
+        }
 
         // Warstwy overlay/top z `exclusive` przejmują klawiaturę (ekran blokady).
         for layer_surface in self.layer_shell_state.layer_surfaces().rev() {
@@ -964,6 +1007,27 @@ impl<BackendData: Backend> SeleneState<BackendData> {
                 pointer.frame(self);
                 return;
             }
+
+            // SSD windows have no client-side resize edges, so a thin strip of
+            // the frame starts a compositor resize. Header clicks still move.
+            //
+            // Okna SSD nie mają własnych krawędzi resize, więc cienki pas ramki
+            // zaczyna zmianę rozmiaru po stronie kompozytora. Pasek tytułu nadal
+            // służy do przesuwania.
+            if button == BTN_LEFT && !logo && self.start_ssd_resize_grab(serial) {
+                let pointer = self.pointer.clone();
+                pointer.button(
+                    self,
+                    &ButtonEvent {
+                        button,
+                        state: state.try_into().unwrap(),
+                        serial,
+                        time: evt.time_msec(),
+                    },
+                );
+                pointer.frame(self);
+                return;
+            }
         }
         let pointer = self.pointer.clone();
         pointer.button(
@@ -1011,18 +1075,11 @@ impl<BackendData: Backend> SeleneState<BackendData> {
         };
         let geometry = window.geometry();
 
-        // Przeciągnięcie zmaksymalizowanego okna najpierw je przywraca.
-        if toplevel
-            .current_state()
-            .states
-            .contains(xdg_toplevel::State::Maximized)
-        {
-            toplevel.with_pending_state(|state| {
-                state.states.unset(xdg_toplevel::State::Maximized);
-                state.size = None;
-            });
-            toplevel.send_configure();
-            initial_window_location = location.to_i32_round();
+        // Przeciągnięcie zmaksymalizowanego okna najpierw je przywraca do
+        // rozmiaru pływającego, z paskiem tytułu pod kursorem.
+        let restored = restore_maximized_for_grab(self, &window, location);
+        if let Some(location) = restored {
+            initial_window_location = location;
         }
 
         let start_data = GrabStartData {
@@ -1037,6 +1094,8 @@ impl<BackendData: Backend> SeleneState<BackendData> {
                 start_data,
                 window,
                 initial_window_location,
+                snap_zone: None,
+                restore_from_maximized: restored.is_some(),
             };
             pointer.set_grab(self, grab, serial, Focus::Clear);
             return true;
@@ -1065,6 +1124,120 @@ impl<BackendData: Backend> SeleneState<BackendData> {
         true
     }
 
+    /// Starts resizing an SSD window when its frame border is grabbed with LMB.
+    ///
+    /// Header clicks are left alone so the window can still be moved. Maximized
+    /// windows are skipped; restore them first with a title-bar drag.
+    ///
+    /// Rozpoczyna zmianę rozmiaru okna SSD, gdy złapany jest jego brzeg LPM.
+    /// Kliknięcia w pasek tytułu zostają bez zmian, żeby nadal można było
+    /// przesuwać okno. Zmaksymalizowane okna są pomijane — najpierw przywróć je
+    /// przeciągnięciem paska tytułu.
+    fn start_ssd_resize_grab(&mut self, serial: Serial) -> bool {
+        let location = self.pointer.current_location();
+        let window = self
+            .space
+            .elements()
+            .rev()
+            .find(|window| {
+                // Najpierw zdejmij `RefMut` — `element_geometry` pyta o geometrię,
+                // a ta znów sięga po `decoration_state()` (inaczej „RefCell already
+                // borrowed” i panika całej sesji).
+                let is_ssd = window.decoration_state().is_ssd;
+                is_ssd
+                    && self
+                        .space
+                        .element_geometry(window)
+                        .map(|geometry| geometry.to_f64().contains(location))
+                        .unwrap_or(false)
+            })
+            .cloned();
+        let Some(window) = window else {
+            return false;
+        };
+        let Some(toplevel) = window.0.toplevel().cloned() else {
+            return false;
+        };
+        if toplevel
+            .current_state()
+            .states
+            .contains(xdg_toplevel::State::Maximized)
+        {
+            return false;
+        }
+        let Some(geometry) = self.space.element_geometry(&window) else {
+            return false;
+        };
+        let local = location - geometry.loc.to_f64();
+        // The header is a move handle; only the content frame resizes.
+        if local.y < HEADER_BAR_HEIGHT as f64 {
+            return false;
+        }
+        let edges = ssd_resize_edges(local, geometry.size);
+        if edges.is_empty() {
+            return false;
+        }
+        let Some(initial_window_location) = self.space.element_location(&window) else {
+            return false;
+        };
+        let content = window.geometry();
+        with_states(toplevel.wl_surface(), |states| {
+            if let Some(data) = states.data_map.get::<RefCell<SurfaceData>>() {
+                data.borrow_mut().resize_state = ResizeState::Resizing(ResizeData {
+                    edges,
+                    initial_window_location,
+                    initial_window_size: content.size,
+                });
+            }
+        });
+        let start_data = GrabStartData {
+            focus: self.surface_under(location),
+            button: BTN_LEFT,
+            location,
+        };
+        let pointer = self.pointer.clone();
+        let grab = PointerResizeSurfaceGrab {
+            start_data,
+            window,
+            edges,
+            initial_window_location,
+            initial_window_size: content.size,
+            last_window_size: content.size,
+        };
+        pointer.set_grab(self, grab, serial, Focus::Clear);
+        true
+    }
+
+    /// True when the pointer is over the shell launcher's input region.
+    ///
+    /// Czy wskaźnik jest nad aktywnym obszarem launchera powłoki.
+    fn pointer_over_launcher(&self, location: Point<f64, Logical>) -> bool {
+        let Some(output) = self.space.output_under(location).next().cloned() else {
+            return false;
+        };
+        let Some(output_geo) = self.space.output_geometry(&output) else {
+            return false;
+        };
+        let layers = layer_map_for_output(&output);
+        let local = location - output_geo.loc.to_f64();
+        let Some(layer) = layers
+            .layer_under(WlrLayer::Overlay, local)
+            .or_else(|| layers.layer_under(WlrLayer::Top, local))
+        else {
+            return false;
+        };
+        if layer.namespace() != "luna-shell" {
+            return false;
+        }
+        let layer_loc = layers
+            .layer_geometry(layer)
+            .map(|geometry| geometry.loc)
+            .unwrap_or_default();
+        layer
+            .surface_under(local - layer_loc.to_f64(), WindowSurfaceType::ALL)
+            .is_some()
+    }
+
     fn update_keyboard_focus(&mut self, location: Point<f64, Logical>, serial: Serial) {
         if self.overview.is_some() {
             return;
@@ -1076,6 +1249,17 @@ impl<BackendData: Backend> SeleneState<BackendData> {
             || touch.map(|touch| touch.is_grabbed()).unwrap_or(false)
         {
             return;
+        }
+
+        // A press outside the open launcher dismisses it without stealing the
+        // click from the window underneath (the pointer region only covers the
+        // bar and the card).
+        //
+        // Klik poza otwartym launcherem zamyka go, nie zabierając kliknięcia
+        // oknu poniżej (obszar wskaźnika obejmuje tylko pasek i kartę).
+        if self.launcher_open && !self.pointer_over_launcher(location) {
+            self.launcher_open = false;
+            self.shell_command("launcher-dismiss");
         }
 
         let output = self.space.output_under(location).next().cloned();
@@ -1880,6 +2064,23 @@ const BTN_RIGHT: u32 = 0x111;
 /// Picks the edge/corner from the cursor position inside the window.
 ///
 /// Wybiera krawędź/narożnik na podstawie pozycji kursora w oknie.
+/// Resize edges for the thin frame strip of an SSD window.
+///
+/// Krawędzie zmiany rozmiaru dla cienkiego pasa ramki okna SSD.
+fn ssd_resize_edges(local: Point<f64, Logical>, size: Size<i32, Logical>) -> ResizeEdge {
+    const BORDER: f64 = 6.0;
+    let mut edges = ResizeEdge::NONE;
+    if local.x <= BORDER {
+        edges |= ResizeEdge::LEFT;
+    } else if local.x >= size.w as f64 - BORDER {
+        edges |= ResizeEdge::RIGHT;
+    }
+    if local.y >= size.h as f64 - BORDER {
+        edges |= ResizeEdge::BOTTOM;
+    }
+    edges
+}
+
 fn resize_edges(local: Point<f64, Logical>, size: Size<i32, Logical>) -> ResizeEdge {
     const MARGIN: f64 = 10.0;
     let mut edges = ResizeEdge::NONE;
@@ -1964,5 +2165,29 @@ mod tests {
             resize_edges(Point::from((50.0, 25.0)), size),
             ResizeEdge::BOTTOM_RIGHT
         );
+    }
+
+    #[test]
+    fn ssd_resize_edges_use_side_and_bottom_strips() {
+        let size = Size::from((100, 100));
+        assert_eq!(
+            ssd_resize_edges(Point::from((4.0, 50.0)), size),
+            ResizeEdge::LEFT
+        );
+        assert_eq!(
+            ssd_resize_edges(Point::from((96.0, 50.0)), size),
+            ResizeEdge::RIGHT
+        );
+        assert_eq!(
+            ssd_resize_edges(Point::from((50.0, 97.0)), size),
+            ResizeEdge::BOTTOM
+        );
+        assert_eq!(
+            ssd_resize_edges(Point::from((4.0, 97.0)), size),
+            ResizeEdge::BOTTOM_LEFT
+        );
+        // The middle, and the title-bar strip along the top, do not resize.
+        assert!(ssd_resize_edges(Point::from((50.0, 50.0)), size).is_empty());
+        assert!(ssd_resize_edges(Point::from((50.0, 2.0)), size).is_empty());
     }
 }

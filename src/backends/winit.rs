@@ -363,6 +363,22 @@ pub fn run_winit(config: SeleneConfig) -> Result<(), Box<dyn std::error::Error>>
                 .position(|job| job.output == output.name())
                 .map(|index| state.screenshot_jobs.remove(index));
             let region = state.region_select.clone();
+            // Native recording of this output, if one is running.
+            //
+            // Natywne nagrywanie tego wyjścia, jeśli trwa.
+            let record = state
+                .recording
+                .as_mut()
+                .filter(|recorder| recorder.output == output.name());
+            // A pending wlr-screencopy request for this output, if any.
+            //
+            // Oczekujące żądanie wlr-screencopy dla tego wyjścia, jeśli jest.
+            let screencopy_job = state
+                .screencopy
+                .jobs
+                .iter()
+                .position(|job| job.output == output.name())
+                .map(|index| state.screencopy.jobs.remove(index));
 
             let space = &mut state.space;
             let damage_tracker = &mut state.backend_data.damage_tracker;
@@ -451,7 +467,13 @@ pub fn run_winit(config: SeleneConfig) -> Result<(), Box<dyn std::error::Error>>
                     &output,
                     space,
                     elements,
-                    ui::ui_elements(space, state.focused_window, &output, renderer),
+                    ui::ui_elements(
+                        space,
+                        state.focused_window,
+                        &output,
+                        state.snap_preview,
+                        renderer,
+                    ),
                     overview_view,
                     screenshot_job
                         .as_ref()
@@ -461,6 +483,8 @@ pub fn run_winit(config: SeleneConfig) -> Result<(), Box<dyn std::error::Error>>
                         .as_ref()
                         .zip(preview_window.as_ref())
                         .map(|(job, window)| (job.nonce, job.path.as_path(), window)),
+                    record,
+                    screencopy_job,
                     renderer,
                     &mut fb,
                     damage_tracker,
@@ -557,6 +581,19 @@ pub fn run_winit(config: SeleneConfig) -> Result<(), Box<dyn std::error::Error>>
             }
         }
 
+        // Recording needs a steady stream of frames even when nothing on screen
+        // changes; nudging the host window keeps `dispatch_new_events` awake.
+        //
+        // Nagrywanie potrzebuje stałego strumienia klatek, nawet gdy nic się nie
+        // zmienia; prośba o redraw nie pozwala pętli zasnąć.
+        if state
+            .recording
+            .as_ref()
+            .is_some_and(|recorder| recorder.output == output.name())
+        {
+            state.backend_data.backend.window().request_redraw();
+        }
+
         let result = event_loop.dispatch(Some(Duration::from_millis(1)), &mut state);
         if result.is_err() {
             state.running.store(false, Ordering::SeqCst);
@@ -564,7 +601,9 @@ pub fn run_winit(config: SeleneConfig) -> Result<(), Box<dyn std::error::Error>>
             state.space.refresh();
             state.foreign_toplevel.cleanup(&state.space);
             state.popups.cleanup();
-            display_handle.flush_clients().unwrap();
+            if let Err(err) = display_handle.flush_clients() {
+                tracing::warn!(?err, "nie można opróżnić buforów klientów");
+            }
         }
 
         #[cfg(feature = "debug")]

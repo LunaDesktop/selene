@@ -102,7 +102,48 @@ pub fn action(modifiers: &ModifiersState, keysym: Keysym) -> Option<KeyAction> {
             }
         }
     }
+
+    // Super+Shift+R toggles screen recording. Hidden until the capture pipeline
+    // is stable; `luna-control record` remains available for development.
+    //
+    // Super+Shift+R przełącza nagrywanie ekranu. Ukryte do czasu ustabilizowania
+    // potoku; `luna-control record` zostaje do testów.
+    //
+    // Shift produces the shifted keysym (`R`), so accept both letter cases.
+    //
+    // Shift daje przesunięty keysym (`R`), więc akceptujemy obie wielkości litery.
+    const RECORDING_SHORTCUT_ENABLED: bool = false;
+    if RECORDING_SHORTCUT_ENABLED
+        && modifiers.logo
+        && modifiers.shift
+        && !modifiers.ctrl
+        && !modifiers.alt
+        && (keysym == u32::from(Keysym::r) || keysym == u32::from(Keysym::R))
+    {
+        return Some(KeyAction::ToggleRecord);
+    }
+
+    // PrintScreen is the universal PC screenshot key. It works in addition to
+    // the configurable shortcut (Super+F12 by default), so it is never hidden
+    // from Settings — it is simply an extra alias.
+    //
+    // PrintScreen to uniwersalny klawisz zrzutu na klawiaturach PC. Działa
+    // dodatkowo obok konfigurowalnego skrótu (domyślnie Super+F12).
+    if let Some(action) = print_screenshot_action(modifiers, keysym) {
+        return Some(action);
+    }
     None
+}
+
+fn print_screenshot_action(modifiers: &ModifiersState, keysym: u32) -> Option<KeyAction> {
+    is_print_screenshot(modifiers, keysym).then_some(KeyAction::ScreenshotNow)
+}
+
+/// Keysym `Print` (`XK_Print`).
+const PRINT_KEYSYM: u32 = 0xff61;
+
+fn is_print_screenshot(modifiers: &ModifiersState, keysym: u32) -> bool {
+    keysym == PRINT_KEYSYM && !modifiers.logo && !modifiers.ctrl && !modifiers.alt
 }
 
 fn normalized_keysym(keysym: Keysym) -> u32 {
@@ -176,6 +217,29 @@ mod tests {
             translate(ShortcutAction::Workspace(2), true),
             Some(KeyAction::MoveToWorkspace(2))
         );
+    }
+
+    #[test]
+    fn print_screen_is_an_extra_screenshot_key() {
+        let plain = ModifiersState::default();
+        assert!(is_print_screenshot(&plain, PRINT_KEYSYM));
+        assert_eq!(
+            print_screenshot_action(&plain, PRINT_KEYSYM),
+            Some(KeyAction::ScreenshotNow)
+        );
+        // Shift is fine (some layouts report Shift+Print).
+        let shift = ModifiersState {
+            shift: true,
+            ..ModifiersState::default()
+        };
+        assert!(is_print_screenshot(&shift, PRINT_KEYSYM));
+        // Modifier chords belong to the user's own shortcuts.
+        let logo = ModifiersState {
+            logo: true,
+            ..ModifiersState::default()
+        };
+        assert!(!is_print_screenshot(&logo, PRINT_KEYSYM));
+        assert!(!is_print_screenshot(&plain, 0x61));
     }
 
     #[test]

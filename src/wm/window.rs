@@ -3,16 +3,17 @@
 //! Wrapper na `Window` — dolicza wysokość paska SSD i trzyma
 //! identyfikator okna używany przez IPC.
 
-use std::{borrow::Cow, time::Duration};
+use std::{borrow::Cow, cell::Cell, time::Duration};
 
 use smithay::{
     backend::renderer::{
         element::{
-            solid::SolidColorRenderElement,
+            memory::MemoryRenderBufferRenderElement,
+            solid::{SolidColorBuffer, SolidColorRenderElement},
             surface::{render_elements_from_surface_tree, WaylandSurfaceRenderElement},
             AsRenderElements, Kind,
         },
-        ImportAll, ImportMem, Renderer, Texture,
+        Color32F, ImportAll, ImportMem, Renderer, Texture,
     },
     desktop::{
         space::SpaceElement, utils::OutputPresentationFeedback, PopupManager, Window,
@@ -52,6 +53,11 @@ use super::{
     rounded::{physical_radius, RoundedElement},
     ssd::HEADER_BAR_HEIGHT,
 };
+
+/// Slight darkening of windows without keyboard focus.
+///
+/// Delikatne przyciemnienie okien bez focusu klawiatury.
+const INACTIVE_DIM: Color32F = Color32F::new(0.0, 0.0, 0.0, 0.16);
 use crate::{
     state::{Backend, SeleneState},
     wm::focus::PointerFocusTarget,
@@ -75,10 +81,71 @@ impl WindowElement {
         self.user_data().insert_if_missing(|| id);
     }
 
+    /// Whether this window currently has keyboard focus (drives the dim veil).
+    ///
+    /// Czy okno ma teraz focus klawiatury (steruje zasłoną przyciemniającą).
+    pub fn is_active(&self) -> bool {
+        self.user_data()
+            .get::<Cell<bool>>()
+            .map(Cell::get)
+            .unwrap_or(false)
+    }
+
+    pub fn set_active(&self, active: bool) {
+        self.user_data().insert_if_missing(|| Cell::new(false));
+        if let Some(cell) = self.user_data().get::<Cell<bool>>() {
+            cell.set(active);
+        }
+    }
+
+    fn maximized_flag(&self) -> &Cell<u8> {
+        self.user_data().insert_if_missing(|| Cell::new(0u8));
+        self.user_data().get::<Cell<u8>>().unwrap()
+    }
+
+    /// Whether the compositor last asked this window to be maximized.
+    ///
+    /// Czy kompozytor ostatnio ustawił to okno jako zmaksymalizowane.
+    pub fn is_maximized(&self) -> bool {
+        self.maximized_flag().get() != 0
+    }
+
+    pub fn set_maximized(&self, maximized: bool) {
+        self.maximized_flag().set(u8::from(maximized));
+    }
+
+    fn restore_geometry_cell(&self) -> &Cell<Option<Rectangle<i32, Logical>>> {
+        self.user_data()
+            .insert_if_missing(|| Cell::new(None::<Rectangle<i32, Logical>>));
+        self.user_data()
+            .get::<Cell<Option<Rectangle<i32, Logical>>>>()
+            .unwrap()
+    }
+
+    /// Geometry to restore when the window leaves maximize/fullscreen.
+    ///
+    /// Geometria do przywrócenia po wyjściu z maksymalizacji lub pełnego ekranu.
+    pub fn store_restore_geometry(&self, geometry: Rectangle<i32, Logical>) {
+        self.restore_geometry_cell().set(Some(geometry));
+    }
+
+    pub fn restore_geometry(&self) -> Option<Rectangle<i32, Logical>> {
+        self.restore_geometry_cell().get()
+    }
+
+    pub fn take_restore_geometry(&self) -> Option<Rectangle<i32, Logical>> {
+        self.restore_geometry_cell().replace(None)
+    }
+
     /// Window title from the last xdg-toplevel configure (for IPC/panels).
     ///
     /// Tytuł okna z ostatniej konfiguracji xdg-toplevel (dla IPC/paneli).
     pub fn title(&self) -> Option<String> {
+        #[cfg(feature = "xwayland")]
+        if let Some(surface) = self.0.x11_surface() {
+            let title = surface.title();
+            return (!title.is_empty()).then_some(title);
+        }
         let surface = self.wl_surface()?;
         with_states(surface.as_ref(), |states| {
             states
@@ -92,6 +159,13 @@ impl WindowElement {
     ///
     /// `app_id` z ostatniej konfiguracji xdg-toplevel (dla IPC/paneli).
     pub fn app_id(&self) -> Option<String> {
+        #[cfg(feature = "xwayland")]
+        if let Some(surface) = self.0.x11_surface() {
+            let class = surface.class();
+            let instance = surface.instance();
+            let id = if class.is_empty() { instance } else { class };
+            return (!id.is_empty()).then_some(id);
+        }
         let surface = self.wl_surface()?;
         with_states(surface.as_ref(), |states| {
             states
@@ -426,20 +500,23 @@ impl<BackendData: Backend> TouchTarget<SeleneState<BackendData>> for SSD {
 impl SpaceElement for WindowElement {
     fn geometry(&self) -> Rectangle<i32, Logical> {
         let mut geo = SpaceElement::geometry(&self.0);
-        if self.decoration_state().is_ssd {
+        let is_ssd = self.decoration_state().is_ssd;
+        if is_ssd {
             geo.size.h += HEADER_BAR_HEIGHT;
         }
         geo
     }
     fn bbox(&self) -> Rectangle<i32, Logical> {
         let mut bbox = SpaceElement::bbox(&self.0);
-        if self.decoration_state().is_ssd {
+        let is_ssd = self.decoration_state().is_ssd;
+        if is_ssd {
             bbox.size.h += HEADER_BAR_HEIGHT;
         }
         bbox
     }
     fn is_in_input_region(&self, point: &Point<f64, Logical>) -> bool {
-        if self.decoration_state().is_ssd {
+        let is_ssd = self.decoration_state().is_ssd;
+        if is_ssd {
             point.y < HEADER_BAR_HEIGHT as f64
                 || SpaceElement::is_in_input_region(
                     &self.0,
@@ -474,6 +551,8 @@ render_elements!(
     Rounded=RoundedElement<WaylandSurfaceRenderElement<R>>,
     Decoration=SolidColorRenderElement,
     RoundedDecoration=RoundedElement<SolidColorRenderElement>,
+    Header=MemoryRenderBufferRenderElement<R>,
+    RoundedHeader=RoundedElement<MemoryRenderBufferRenderElement<R>>,
 );
 
 impl<R: Renderer> std::fmt::Debug for WindowRenderElement<R> {
@@ -485,6 +564,8 @@ impl<R: Renderer> std::fmt::Debug for WindowRenderElement<R> {
             Self::RoundedDecoration(arg0) => {
                 f.debug_tuple("RoundedDecoration").field(arg0).finish()
             }
+            Self::Header(arg0) => f.debug_tuple("Header").field(arg0).finish(),
+            Self::RoundedHeader(arg0) => f.debug_tuple("RoundedHeader").field(arg0).finish(),
             Self::_GenericCatcher(arg0) => f.debug_tuple("_GenericCatcher").field(arg0).finish(),
         }
     }
@@ -493,7 +574,7 @@ impl<R: Renderer> std::fmt::Debug for WindowRenderElement<R> {
 impl<R> AsRenderElements<R> for WindowElement
 where
     R: Renderer + ImportAll + ImportMem,
-    R::TextureId: Clone + Texture + 'static,
+    R::TextureId: Send + Clone + Texture + 'static,
 {
     type RenderElement = WindowRenderElement<R>;
 
@@ -578,23 +659,27 @@ where
         if is_ssd {
             let width = window_geo.size.w;
             decoration.header_bar.redraw(width as u32);
-            let header_elements = AsRenderElements::<R>::render_elements::<SolidColorRenderElement>(
-                &decoration.header_bar,
-                renderer,
-                location,
-                scale,
-                alpha,
-            );
-            elements.extend(header_elements.into_iter().map(|element| {
-                if radius > 0 {
-                    WindowRenderElement::RoundedDecoration(RoundedElement::new(
-                        element, outer, radius,
-                    ))
-                } else {
-                    WindowRenderElement::Decoration(element)
+            let title = self.title().unwrap_or_default();
+            if let Some(buffer) = decoration.header_buffer(&title, scale.x) {
+                if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    location.to_f64(),
+                    &buffer,
+                    None,
+                    None,
+                    Some(Size::from((width, HEADER_BAR_HEIGHT))),
+                    Kind::Unspecified,
+                ) {
+                    elements.push(if radius > 0 {
+                        WindowRenderElement::RoundedHeader(RoundedElement::new(
+                            element, outer, radius,
+                        ))
+                    } else {
+                        WindowRenderElement::Header(element)
+                    });
                 }
-            }));
-            location.y += (scale.y * HEADER_BAR_HEIGHT as f64) as i32;
+            }
+            location.y += (scale.y * f64::from(HEADER_BAR_HEIGHT)) as i32;
         }
 
         let content = render_elements_from_surface_tree::<R, WaylandSurfaceRenderElement<R>>(
@@ -612,6 +697,55 @@ where
                 WindowRenderElement::Window(element)
             }
         }));
+
+        // Inactive windows get a translucent veil. It goes first in this window's
+        // list, so it sits above the window itself but below windows above it.
+        //
+        // Nieaktywne okna dostają półprzezroczystą zasłonę. Trafia na początek
+        // listy tego okna, więc leży nad samym oknem, ale pod oknami wyżej.
+        if !self.is_active() {
+            // CSD windows carry shadow margins in their bbox; dim only the
+            // visible window geometry so inactive windows don't get a dark halo.
+            //
+            // Okna CSD mają w bbox marginesy cienia; przyciemniamy tylko
+            // widoczną geometrię, żeby nieaktywne okna nie dostały ciemnej aureoli.
+            let (veil_outer, logical_size) = if is_ssd {
+                (
+                    outer,
+                    Size::<i32, Logical>::from((
+                        window_geo.size.w,
+                        window_geo.size.h + HEADER_BAR_HEIGHT,
+                    )),
+                )
+            } else {
+                (
+                    Rectangle::new(
+                        location + window_geo.loc.to_physical_precise_round(scale),
+                        window_geo.size.to_physical_precise_round(scale),
+                    ),
+                    window_geo.size,
+                )
+            };
+            let buffer = SolidColorBuffer::new(logical_size, INACTIVE_DIM);
+            let veil = SolidColorRenderElement::from_buffer(
+                &buffer,
+                veil_outer.loc,
+                scale,
+                1.0,
+                Kind::Unspecified,
+            );
+            let veil_radius = if maximized { 0 } else { physical_radius(scale) };
+            let veil = if veil_radius > 0 {
+                WindowRenderElement::RoundedDecoration(RoundedElement::new(
+                    veil,
+                    veil_outer,
+                    veil_radius,
+                ))
+            } else {
+                WindowRenderElement::Decoration(veil)
+            };
+            elements.insert(0, veil);
+        }
 
         elements.into_iter().map(C::from).collect()
     }

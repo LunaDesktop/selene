@@ -17,9 +17,11 @@ mod cursor;
 mod drawing;
 mod handlers;
 mod ipc;
+mod record;
 mod render;
 mod screenshot;
 mod state;
+mod trust;
 mod ui;
 mod wallpaper;
 mod wm;
@@ -74,6 +76,11 @@ fn main() -> ExitCode {
             }
         }
         i += 1;
+    }
+
+    if let Err(err) = libluna_core::runtime::ensure_runtime_dir() {
+        error!(?err, "brak bezpiecznego XDG_RUNTIME_DIR — odmawiam startu");
+        return ExitCode::FAILURE;
     }
 
     let config = SeleneConfig::from_env();

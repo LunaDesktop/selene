@@ -342,6 +342,15 @@ fn flags_for(window: &WindowElement, focused: Option<WindowId>, minimized: bool)
             flags.push(STATE_FULLSCREEN);
         }
     }
+    #[cfg(feature = "xwayland")]
+    if let Some(surface) = window.0.x11_surface() {
+        if surface.is_maximized() {
+            flags.push(STATE_MAXIMIZED);
+        }
+        if surface.is_fullscreen() {
+            flags.push(STATE_FULLSCREEN);
+        }
+    }
     if !minimized && focused == window.id() {
         flags.push(STATE_ACTIVATED);
     }
@@ -382,11 +391,19 @@ impl<BackendData: Backend> GlobalDispatch<manager::ZwlrForeignToplevelManagerV1,
     fn bind(
         state: &mut Self,
         dh: &DisplayHandle,
-        _client: &Client,
+        client: &Client,
         resource: New<manager::ZwlrForeignToplevelManagerV1>,
         _data: &(),
         data_init: &mut DataInit<'_, Self>,
     ) {
+        // Lista okien jest wrażliwa (tytuły, app_id, stan fokusa). Widzi ją
+        // wyłącznie powłoka i inne zaufane komponenty Luny.
+        if !crate::trust::trusted_client(client, dh) {
+            tracing::warn!(client = ?client.id(), "odmowa dostępu do foreign-toplevel");
+            let mgr = data_init.init(resource, ());
+            let _ = mgr.send_event(manager::Event::Finished);
+            return;
+        }
         let mgr = data_init.init(resource, ());
         state
             .foreign_toplevel

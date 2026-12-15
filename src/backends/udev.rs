@@ -82,7 +82,7 @@ use smithay::{
             EventLoop, LoopHandle, RegistrationToken,
         },
         drm::{
-            control::{connector, crtc, Device, ModeTypeFlags},
+            control::{connector, crtc, Device, Mode as DrmMode, ModeTypeFlags},
             Device as _,
         },
         input::{DeviceCapability, Libinput},
@@ -144,7 +144,11 @@ pub struct UdevData {
     primary_gpu: DrmNode,
     gpus: GpuManager<GbmGlesBackend<GlesRenderer, DrmDeviceFd>>,
     backends: HashMap<DrmNode, BackendData>,
-    pointer_images: Vec<(xcursor::parser::Image, MemoryRenderBuffer)>,
+    /// Cache buforów kursora: `(obraz, skala całkowita, bufor)`.
+    ///
+    /// Cursor buffer cache: `(image, integer scale, buffer)`. The theme may reuse
+    /// one bitmap for several requested sizes, so the scale must be part of the key.
+    pointer_images: Vec<(xcursor::parser::Image, i32, MemoryRenderBuffer)>,
     pointer_element: PointerElement,
     #[cfg(feature = "debug")]
     fps_texture: Option<MultiTexture>,
@@ -229,6 +233,41 @@ impl Backend for UdevData {
         });
     }
 
+    fn set_output_mode(&mut self, output: &Output, mode: Option<WlMode>) -> Option<WlMode> {
+        let id = output.user_data().get::<UdevOutputId>().copied()?;
+        let backend = self.backends.get_mut(&id.device_id)?;
+        let target = {
+            let modes = &backend.surfaces.get(&id.crtc)?.modes;
+            match mode {
+                // Dokładny tryb: rozmiar + odświeżanie z tolerancją 1 Hz (EDID
+                // liczy odświeżanie z timingów, więc 60 Hz bywa 59.94).
+                //
+                // Exact mode: size + refresh within 1 Hz (EDID timing drift).
+                Some(want) => modes.iter().copied().find(|candidate| {
+                    let (w, h) = candidate.size();
+                    w as i32 == want.size.w
+                        && h as i32 == want.size.h
+                        && (want.refresh <= 0
+                            || (WlMode::from(*candidate).refresh - want.refresh).abs() <= 1000)
+                })?,
+                // `auto` = tryb preferred z EDID (albo pierwszy zgłoszony).
+                //
+                // `auto` = EDID preferred mode (or the first advertised one).
+                None => modes
+                    .iter()
+                    .copied()
+                    .find(|candidate| candidate.mode_type().contains(ModeTypeFlags::PREFERRED))
+                    .or_else(|| modes.first().copied())?,
+            }
+        };
+        backend.drm_output_manager.with_compositors(|compositors| {
+            let compositor = compositors.get(&id.crtc)?;
+            let mut compositor = compositor.lock().ok()?;
+            compositor.use_mode(target).ok()
+        })?;
+        Some(WlMode::from(target))
+    }
+
     fn early_import(&mut self, surface: &wl_surface::WlSurface) {
         if let Err(err) = self.gpus.early_import(self.primary_gpu, surface) {
             warn!("Early buffer import failed: {}", err);
@@ -261,9 +300,7 @@ pub fn run_udev(config: SeleneConfig) -> Result<(), Box<dyn std::error::Error>> 
     /*
      * Initialize the compositor
      */
-    let primary_gpu = if let Ok(var) = std::env::var("SELENE_DRM_DEVICE") {
-        DrmNode::from_path(var).expect("Invalid drm device path")
-    } else {
+    let detected_primary = || {
         primary_gpu(session.seat())
             .unwrap()
             .and_then(|x| {
@@ -279,6 +316,16 @@ pub fn run_udev(config: SeleneConfig) -> Result<(), Box<dyn std::error::Error>> 
                     .find_map(|x| DrmNode::from_path(x).ok())
                     .expect("No GPU!")
             })
+    };
+    let primary_gpu = match std::env::var("SELENE_DRM_DEVICE") {
+        Ok(var) => match DrmNode::from_path(var) {
+            Ok(node) => node,
+            Err(err) => {
+                warn!(?err, "niepoprawny SELENE_DRM_DEVICE — używam autodetekcji");
+                detected_primary()
+            }
+        },
+        Err(_) => detected_primary(),
     };
     info!("Using {} as primary gpu.", primary_gpu);
 
@@ -578,7 +625,9 @@ pub fn run_udev(config: SeleneConfig) -> Result<(), Box<dyn std::error::Error>> 
             state.space.refresh();
             state.foreign_toplevel.cleanup(&state.space);
             state.popups.cleanup();
-            display_handle.flush_clients().unwrap();
+            if let Err(err) = display_handle.flush_clients() {
+                warn!(?err, "nie można opróżnić buforów klientów");
+            }
         }
     }
 
@@ -679,6 +728,8 @@ struct SurfaceData {
         DrmDeviceFd,
     >,
     disable_direct_scanout: bool,
+    /// Tryby zgłoszone przez złącze (pełne dane DRM do `use_mode`).
+    modes: Vec<DrmMode>,
     #[cfg(feature = "debug")]
     fps: fps_ticker::Fps,
     #[cfg(feature = "debug")]
@@ -907,6 +958,19 @@ impl SeleneState<UdevData> {
             render_formats,
         );
 
+        let leasing_global = {
+            let dh = self.display_handle.clone();
+            DrmLeaseState::new_with_filter::<SeleneState<UdevData>, _>(
+                &self.display_handle,
+                &node,
+                move |client| crate::trust::trusted_client(client, &dh),
+            )
+            .inspect_err(|err| {
+                warn!(?err, "Failed to initialize drm lease global for: {}", node);
+            })
+            .ok()
+        };
+
         self.backend_data.backends.insert(
             node,
             BackendData {
@@ -916,14 +980,7 @@ impl SeleneState<UdevData> {
                 non_desktop_connectors: Vec::new(),
                 render_node,
                 surfaces: HashMap::new(),
-                leasing_global: DrmLeaseState::new::<SeleneState<UdevData>>(
-                    &self.display_handle,
-                    &node,
-                )
-                .inspect_err(|err| {
-                    warn!(?err, "Failed to initialize drm lease global for: {}", node);
-                })
-                .ok(),
+                leasing_global,
                 active_leases: Vec::new(),
             },
         );
@@ -997,13 +1054,44 @@ impl SeleneState<UdevData> {
                 );
             }
         } else {
-            let mode_id = connector
+            // Default: the EDID preferred mode. A saved mode from Settings wins
+            // over it (see below), so a user choice survives logout.
+            //
+            // Domyślnie tryb preferred z EDID; zapisany tryb z Ustawień ma
+            // pierwszeństwo (niżej), więc wybór użytkownika przeżywa wylogowanie.
+            let default_mode_id = connector
                 .modes()
                 .iter()
                 .position(|mode| mode.mode_type().contains(ModeTypeFlags::PREFERRED))
                 .unwrap_or(0);
+            let default_mode = connector.modes()[default_mode_id];
 
-            let drm_mode = connector.modes()[mode_id];
+            // Tryb zapisany w Ustawieniach ma pierwszeństwo nad EDID preferred —
+            // bez tego wybrana rozdzielczość wracała do „preferred” po wylogowaniu.
+            //
+            // A mode saved in Settings wins over the EDID preferred mode; without
+            // this, the chosen resolution reverted after logout.
+            let saved = libluna_core::display::DisplaySettings::load().mode_for(&output_name);
+            let drm_mode = saved
+                .and_then(|wanted| {
+                    connector
+                        .modes()
+                        .iter()
+                        .copied()
+                        .filter(|mode| {
+                            let (w, h) = mode.size();
+                            w == wanted.width && h == wanted.height
+                        })
+                        .max_by_key(|mode| {
+                            let refresh = WlMode::from(*mode).refresh;
+                            let exact = wanted.refresh == 0
+                                || ((refresh as f64 / 1000.0).round() as u16)
+                                    .abs_diff(wanted.refresh)
+                                    <= 1;
+                            (exact, refresh)
+                        })
+                })
+                .unwrap_or(default_mode);
             let wl_mode = WlMode::from(drm_mode);
 
             let (phys_w, phys_h) = connector.size().unwrap_or((0, 0));
@@ -1023,14 +1111,12 @@ impl SeleneState<UdevData> {
             });
             let position = (x, 0).into();
 
-            // Optional UI scale for HiDPI panels; 1.0 (the default) means native pixels.
+            // Skala UI: `SELENE_SCALE` (nadpisanie do testów) → `displays.conf`
+            // (Ustawienia → Ekran) → 1.0.
             //
-            // Opcjonalna skala UI dla ekranów HiDPI; 1.0 (domyślnie) to piksele natywne.
-            let output_scale = std::env::var("SELENE_SCALE")
-                .ok()
-                .and_then(|value| value.parse::<f64>().ok())
-                .filter(|scale| *scale > 0.0)
-                .map(OutputScale::Fractional);
+            // UI scale: `SELENE_SCALE` (test override) → `displays.conf`
+            // (Settings → Screen) → 1.0.
+            let output_scale = ui_scale(&output.name());
 
             output.set_preferred(wl_mode);
             output.change_current_state(Some(wl_mode), None, output_scale, Some(position));
@@ -1122,6 +1208,7 @@ impl SeleneState<UdevData> {
                 global: Some(global),
                 drm_output,
                 disable_direct_scanout,
+                modes: connector.modes().to_vec(),
                 #[cfg(feature = "debug")]
                 fps: fps_ticker::Fps::default(),
                 #[cfg(feature = "debug")]
@@ -1555,11 +1642,17 @@ impl SeleneState<UdevData> {
 
         let start = Instant::now();
 
-        // Kursor rysujemy w skali 1×; skala wyjścia trafia do elementów okien.
+        // Kursor ładujemy w skali całkowitej (ceil), a `MemoryRenderBuffer`
+        // dostaje tę samą skalę — przy 125% źródło ma 2× pikseli i jest
+        // zmniejszane do 1.25×, zamiast rozciągania 1× (rozmyty kursor).
+        //
+        // Load the cursor at the integer (ceil) scale and tag the buffer with it:
+        // at 125% a 2× source is downsampled to 1.25× instead of upscaling 1×.
+        let cursor_scale = output.current_scale().integer_scale().max(1);
         let frame = self
             .backend_data
             .pointer_image
-            .get_image(1 /*scale*/, self.clock.now().into());
+            .get_image(cursor_scale as u32, self.clock.now().into());
 
         let primary_gpu = self.backend_data.primary_gpu;
         let render_node = surface.render_node.unwrap_or(primary_gpu);
@@ -1576,8 +1669,8 @@ impl SeleneState<UdevData> {
         let pointer_images = &mut self.backend_data.pointer_images;
         let pointer_image = pointer_images
             .iter()
-            .find_map(|(image, texture)| {
-                if image == &frame {
+            .find_map(|(image, scale, texture)| {
+                if image == &frame && *scale == cursor_scale {
                     Some(texture.clone())
                 } else {
                     None
@@ -1588,11 +1681,11 @@ impl SeleneState<UdevData> {
                     &frame.pixels_rgba,
                     Fourcc::Argb8888,
                     (frame.width as i32, frame.height as i32),
-                    1,
+                    cursor_scale,
                     Transform::Normal,
                     None,
                 );
-                pointer_images.push((frame, buffer.clone()));
+                pointer_images.push((frame, cursor_scale, buffer.clone()));
                 buffer
             });
 
@@ -1604,6 +1697,26 @@ impl SeleneState<UdevData> {
             .position(|job| job.output == output.name())
             .map(|index| self.screenshot_jobs.remove(index));
         let region = self.region_select.clone();
+        // Keep frames coming while this output is being recorded.
+        //
+        // Utrzymujemy klatki, gdy to wyjście jest nagrywane.
+        let recording = self
+            .recording
+            .as_ref()
+            .is_some_and(|recorder| recorder.output == output.name());
+        let record = self
+            .recording
+            .as_mut()
+            .filter(|recorder| recorder.output == output.name());
+        // A pending wlr-screencopy request for this output, if any.
+        //
+        // Oczekujące żądanie wlr-screencopy dla tego wyjścia, jeśli jest.
+        let screencopy_job = self
+            .screencopy
+            .jobs
+            .iter()
+            .position(|job| job.output == output.name())
+            .map(|index| self.screencopy.jobs.remove(index));
 
         let result = render_surface(
             surface,
@@ -1616,6 +1729,7 @@ impl SeleneState<UdevData> {
             &self.dnd_icon,
             &mut self.cursor_status,
             self.focused_window,
+            self.snap_preview,
             overview_view,
             screenshot_job
                 .as_ref()
@@ -1625,6 +1739,8 @@ impl SeleneState<UdevData> {
                 .as_ref()
                 .zip(preview_window.as_ref())
                 .map(|(job, window)| (job.nonce, job.path.as_path(), window)),
+            record,
+            screencopy_job,
         );
         let reschedule = match result {
             Ok((has_rendered, states)) => {
@@ -1662,7 +1778,7 @@ impl SeleneState<UdevData> {
             }
         };
 
-        if reschedule {
+        if reschedule || recording {
             let output_refresh = match output.current_mode() {
                 Some(mode) => mode.refresh,
                 None => return,
@@ -1709,10 +1825,13 @@ fn render_surface<'a>(
     dnd_icon: &Option<DndIcon>,
     cursor_status: &mut CursorImageStatus,
     focused_window: Option<WindowId>,
+    snap_preview: Option<Rectangle<i32, Logical>>,
     overview: Option<&crate::wm::OverviewState>,
     screenshot: Option<(&std::path::Path, Option<Rectangle<i32, Physical>>)>,
     region: Option<&crate::state::RegionSelect>,
     preview: Option<(u64, &std::path::Path, &WindowElement)>,
+    record: Option<&mut crate::record::Recorder>,
+    screencopy: Option<crate::handlers::screencopy::ScreencopyJob>,
 ) -> Result<(bool, RenderElementStates), SwapBuffersError> {
     let output_geometry = space.output_geometry(output).unwrap();
     let scale = Scale::from(output.current_scale().fractional_scale());
@@ -1793,7 +1912,7 @@ fn render_surface<'a>(
         output,
         space,
         custom_elements,
-        ui::ui_elements(space, focused_window, output, renderer),
+        ui::ui_elements(space, focused_window, output, snap_preview, renderer),
         overview,
         region,
         renderer,
@@ -1808,6 +1927,18 @@ fn render_surface<'a>(
         {
             warn!(%err, path = %path.display(), "zrzut ekranu nie powiódł się");
         }
+    }
+    if let Some(recorder) = record {
+        // DRM (multi-GPU) readback is already top-down.
+        //
+        // Odczyt DRM (multi-GPU) jest już od góry.
+        recorder.capture_frame(renderer, output, &elements, clear_color, false);
+    }
+    if let Some(job) = screencopy {
+        // DRM (multi-GPU) readback is already top-down.
+        //
+        // Odczyt DRM (multi-GPU) jest już od góry.
+        job.render(renderer, output, &elements, clear_color, false);
     }
     if let Some((nonce, path, window)) = preview {
         // DRM (multi-GPU) readback is already top-down, so do not flip it.
@@ -1855,4 +1986,19 @@ fn render_surface<'a>(
     }
 
     Ok((rendered, states))
+}
+
+/// Skala UI wyjścia: `SELENE_SCALE` (nadpisanie do testów) → `displays.conf`.
+///
+/// `None` = skala natywna (1.0), czyli brak jawnego `OutputScale`.
+///
+/// Output UI scale: `SELENE_SCALE` (test override) → `displays.conf` → native.
+fn ui_scale(output: &str) -> Option<OutputScale> {
+    let from_env = std::env::var("SELENE_SCALE")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|scale| scale.is_finite() && (0.5..=4.0).contains(scale));
+    from_env
+        .or_else(|| libluna_core::display::DisplaySettings::load().scale_for(output))
+        .map(OutputScale::Fractional)
 }

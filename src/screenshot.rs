@@ -11,6 +11,8 @@
 //! `wlr-screencopy` i działa tak samo na DRM i w zagnieżdżonym `winit`.
 
 use std::{
+    io::Write,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -51,9 +53,16 @@ const PREVIEW_CLEAR: Color32F = Color32F::new(0.08, 0.09, 0.12, 1.0);
 ///
 /// Gdzie zapisywany jest bieżący podgląd okna (jeden, wielokrotnie używany plik).
 pub fn preview_path() -> PathBuf {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+        return PathBuf::from(runtime).join("luna-window-preview.png");
+    }
+    // Bez XDG_RUNTIME_DIR nie piszemy do współdzielonego /tmp pod stałą nazwą.
+    let uid = std::fs::metadata("/proc/self")
+        .map(|metadata| metadata.uid())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("luna-preview-{uid}"));
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     dir.join("luna-window-preview.png")
 }
 
@@ -116,6 +125,7 @@ where
         path,
         flip_readback,
         crop,
+        false,
     )?;
 
     // Ask the Luna shell to show the toast. We deliberately do not rely on the
@@ -185,22 +195,69 @@ where
         path,
         flip_readback,
         Some(Rectangle::from_size((width, height).into())),
+        true,
     )
 }
 
-/// Renders `elements` offscreen, reads the pixels back and writes a PNG.
+/// One frame read back from an offscreen render (top-down RGBA).
 ///
-/// Renderuje `elements` poza ekranem, odczytuje piksele i zapisuje PNG.
+/// Jedna klatka odczytana z renderu poza ekranem (RGBA od góry).
+#[derive(Debug, Clone)]
+pub struct CapturedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Renders `elements` offscreen and reads the pixels back as RGBA.
+///
+/// Renderuje `elements` poza ekranem i odczytuje piksele jako RGBA. Wspólna
+/// ścieżka dla zrzutów (PNG) i nagrywania (strumień klatek do `ffmpeg`).
 #[allow(clippy::too_many_arguments)]
-fn render_to_file<R>(
+pub fn capture_rgba<R>(
     renderer: &mut R,
     output: &Output,
     elements: &[OutputRenderElements<R, WindowRenderElement<R>>],
     clear_color: Color32F,
-    path: &Path,
     flip_readback: bool,
     crop: Option<Rectangle<i32, Physical>>,
-) -> Result<(), String>
+) -> Result<CapturedFrame, String>
+where
+    R: Renderer + ImportAll + ImportMem + ExportMem + Offscreen<GlesTexture>,
+    R::TextureId: Clone + Send + 'static,
+{
+    let mode = output
+        .current_mode()
+        .ok_or_else(|| "wyjście nie ma bieżącego trybu".to_owned())?;
+    let size: Size<i32, Buffer> = Size::from((mode.size.w, mode.size.h));
+    let mut target = renderer
+        .create_buffer(Fourcc::Abgr8888, size)
+        .map_err(|err| format!("nie można utworzyć bufora zrzutu: {err}"))?;
+    capture_rgba_into(
+        renderer,
+        &mut target,
+        output,
+        elements,
+        clear_color,
+        flip_readback,
+        crop,
+    )
+}
+
+/// Reads a frame back from an existing offscreen buffer.
+///
+/// Odczytuje klatkę z istniejącego bufora poza ekranem. Rekorder trzyma ten
+/// bufor między klatkami, żeby nie alokować tekstury 30 razy na sekundę.
+#[allow(clippy::too_many_arguments)]
+pub fn capture_rgba_into<R>(
+    renderer: &mut R,
+    target: &mut GlesTexture,
+    output: &Output,
+    elements: &[OutputRenderElements<R, WindowRenderElement<R>>],
+    clear_color: Color32F,
+    flip_readback: bool,
+    crop: Option<Rectangle<i32, Physical>>,
+) -> Result<CapturedFrame, String>
 where
     R: Renderer + ImportAll + ImportMem + ExportMem + Offscreen<GlesTexture>,
     R::TextureId: Clone + Send + 'static,
@@ -211,11 +268,8 @@ where
     let size: Size<i32, Buffer> = Size::from((mode.size.w, mode.size.h));
     let format = Fourcc::Abgr8888;
 
-    let mut target = renderer
-        .create_buffer(format, size)
-        .map_err(|err| format!("nie można utworzyć bufora zrzutu: {err}"))?;
     let mut framebuffer = renderer
-        .bind(&mut target)
+        .bind(target)
         .map_err(|err| format!("nie można związać bufora zrzutu: {err}"))?;
 
     // A fresh tracker has no accumulated damage, so the first frame is drawn in
@@ -273,11 +327,54 @@ where
     } else {
         (size.w as u32, size.h as u32, rgba)
     };
-    let png = libluna_render::wallpaper::encode_png_rgba(&rgba, out_w, out_h)
+    Ok(CapturedFrame {
+        width: out_w,
+        height: out_h,
+        rgba,
+    })
+}
+
+/// Renders `elements` offscreen, reads the pixels back and writes a PNG.
+///
+/// Renderuje `elements` poza ekranem, odczytuje piksele i zapisuje PNG.
+#[allow(clippy::too_many_arguments)]
+fn render_to_file<R>(
+    renderer: &mut R,
+    output: &Output,
+    elements: &[OutputRenderElements<R, WindowRenderElement<R>>],
+    clear_color: Color32F,
+    path: &Path,
+    flip_readback: bool,
+    crop: Option<Rectangle<i32, Physical>>,
+    overwrite: bool,
+) -> Result<(), String>
+where
+    R: Renderer + ImportAll + ImportMem + ExportMem + Offscreen<GlesTexture>,
+    R::TextureId: Clone + Send + 'static,
+{
+    let frame = capture_rgba(renderer, output, elements, clear_color, flip_readback, crop)?;
+    let png = libluna_render::wallpaper::encode_png_rgba(&frame.rgba, frame.width, frame.height)
         .ok_or_else(|| "nie można zakodować PNG".to_owned())?;
-    std::fs::write(path, png)
+    write_screenshot(path, &png, overwrite)
         .map_err(|err| format!("nie można zapisać {}: {err}", path.display()))?;
     Ok(())
+}
+
+/// Zapisuje plik bez podążania za symlinkiem; zrzuty nie nadpisują istniejących.
+fn write_screenshot(path: &Path, data: &[u8], overwrite: bool) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).mode(0o600);
+    if overwrite {
+        options.create(true).truncate(true);
+    } else {
+        options.create_new(true);
+    }
+    // Linux: O_NOFOLLOW — atakujący nie podstawi dowiązania do /etc/shadow.
+    #[cfg(target_os = "linux")]
+    options.custom_flags(0o400000);
+    let mut file = options.open(path)?;
+    file.write_all(data)?;
+    file.flush()
 }
 
 /// Tells `luna-shell` that a screenshot was written so it can show a toast.
@@ -315,11 +412,12 @@ fn flip_rows(data: &mut [u8], row_bytes: usize, height: usize) {
     if row_bytes == 0 || height < 2 {
         return;
     }
-    for row in 0..height / 2 {
-        let top = row * row_bytes;
-        let bottom = (height - 1 - row) * row_bytes;
-        for offset in 0..row_bytes {
-            data.swap(top + offset, bottom + offset);
-        }
+    // Swapping row slices moves only the slice headers, not millions of pixels.
+    //
+    // Zamiana wierszy przesuwa tylko nagłówki slice'ów, a nie miliony pikseli.
+    let mut rows: Vec<&mut [u8]> = data.chunks_exact_mut(row_bytes).collect();
+    let count = rows.len();
+    for row in 0..count / 2 {
+        rows.swap(row, count - 1 - row);
     }
 }

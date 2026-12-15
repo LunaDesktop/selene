@@ -50,14 +50,19 @@ libluna-widgets = { path = "../libluna/crates/libluna-widgets", version = "0.0.9
 libluna-core = { path = "../libluna/crates/libluna-core", version = "0.0.9" }
 # Skaner connectorów/CRTC w backendzie udev korzysta bezpośrednio z ioctl DRM.
 drm = "0.14"
+# Weryfikacja `SO_PEERCRED` dla gniazd Unix (pid/uid klienta).
+rustix = { version = "0.38", features = ["net", "time"] }
 
 [features]
 # Backendy są zawsze kompilowane, ale flagi pozwalają zostawić zgodność
 # z blokami `#[cfg(feature = ...)]` przeniesionymi z Anvila.
-default = ["winit", "udev", "egl"]
+default = ["winit", "udev", "egl", "xwayland"]
 winit = []
 udev = []
 egl = []
+# Kod X11 jest kompilowany tylko z tą flagą; Smithay dostarcza XWM i powłokę
+# `xwayland_shell_v1`. Bez niej Selene nie uruchamia Xwaylanda (brak DISPLAY).
+xwayland = ["smithay/xwayland"]
 
 [dev-dependencies]
 # Klient Waylanda używany wyłącznie przez przykłady diagnostyczne.

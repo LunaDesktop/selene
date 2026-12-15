@@ -9,6 +9,7 @@
 //! zmiany nazw, powtarzanie klawiszy i układ wyjść działały bez restartu sesji.
 
 use std::{
+    cell::RefCell,
     fs::Permissions,
     io::{self, Read},
     os::unix::{
@@ -16,11 +17,16 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::PathBuf,
-    time::Duration,
+    rc::Rc,
 };
 
 use smithay::{
-    reexports::calloop::{generic::Generic, Interest, LoopHandle, Mode, PostAction},
+    desktop::layer_map_for_output,
+    output::{Mode as WlMode, Scale},
+    reexports::{
+        calloop::{generic::Generic, Interest, LoopHandle, Mode, PostAction},
+        wayland_server::Resource,
+    },
     utils::SERIAL_COUNTER,
 };
 use tracing::{info, warn};
@@ -32,6 +38,9 @@ use crate::{
         workspace,
     },
 };
+
+/// Górny limit jednego polecenia `luna-control`.
+const MAX_CONTROL_COMMAND: usize = 8 * 1024;
 
 /// Binds the socket and registers its listener with calloop.
 ///
@@ -49,13 +58,32 @@ pub fn start<BackendData: Backend + 'static>(
     let _ = std::fs::set_permissions(&path, Permissions::from_mode(0o600));
     info!(path = %path.display(), "gniazdo sterowania luna-control gotowe");
 
+    let accept_handle = handle.clone();
     handle
         .insert_source(
             Generic::new(listener, Interest::READ, Mode::Level),
-            |_, listener, state| {
+            move |_, listener, _state| {
                 loop {
                     match listener.accept() {
-                        Ok((stream, _)) => handle_client(state, stream),
+                        Ok((stream, _)) => {
+                            let trusted = crate::trust::trusted_unix_peer(
+                                &stream,
+                                crate::trust::CONTROL_CLIENTS,
+                            );
+                            if !trusted {
+                                // Same-UID clients outside the allowlist may only
+                                // minimize their own window (the CSD fallback).
+                                //
+                                // Klienci spoza listy zaufania (ten sam UID) mogą
+                                // jedynie minimalizować własne okno.
+                                tracing::debug!(
+                                    "luna-control: klient spoza listy zaufania — tylko własna minimalizacja"
+                                );
+                            }
+                            if let Err(err) = register_client(&accept_handle, stream, trusted) {
+                                warn!(?err, "luna-control: nie można zarejestrować klienta");
+                            }
+                        }
                         Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => break,
                         Err(err) => {
                             warn!(?err, "luna-control: błąd accept()");
@@ -71,34 +99,99 @@ pub fn start<BackendData: Backend + 'static>(
     Some(path)
 }
 
-fn handle_client<BackendData: Backend>(
-    state: &mut SeleneState<BackendData>,
-    mut stream: UnixStream,
-) {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
-    let mut buffer = [0u8; 4096];
-    let mut text = String::new();
-    loop {
-        match stream.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(read) => {
-                text.push_str(&String::from_utf8_lossy(&buffer[..read]));
-                if text.contains('\n') {
-                    break;
+fn register_client<BackendData: Backend + 'static>(
+    handle: &LoopHandle<'static, SeleneState<BackendData>>,
+    stream: UnixStream,
+    trusted: bool,
+) -> io::Result<()> {
+    stream.set_nonblocking(true)?;
+    let peer_pid = crate::trust::peer_pid(&stream);
+    let buffer = Rc::new(RefCell::new(Vec::with_capacity(256)));
+    handle
+        .insert_source(
+            Generic::new(stream, Interest::READ, Mode::Level),
+            move |_, stream, state| {
+                // `NoIoDrop` musi pozostać zarejestrowany; bierzemy &mut tylko
+                // na czas odczytu i nie przenosimy obiektu.
+                let stream = unsafe { stream.get_mut() };
+                let mut buffer = buffer.borrow_mut();
+                let mut chunk = [0u8; 1024];
+                match stream.read(&mut chunk) {
+                    Ok(0) => return Ok(PostAction::Remove),
+                    Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                    Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        return Ok(PostAction::Continue)
+                    }
+                    Err(_) => return Ok(PostAction::Remove),
                 }
-            }
-            Err(ref err)
-                if err.kind() == io::ErrorKind::WouldBlock
-                    || err.kind() == io::ErrorKind::TimedOut =>
-            {
-                break;
-            }
-            Err(_) => break,
-        }
-    }
 
-    for line in text.lines() {
-        handle_line(state, line.trim());
+                if let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
+                    let text = String::from_utf8_lossy(&buffer[..position]).into_owned();
+                    for line in text.lines() {
+                        let line = line.trim();
+                        if trusted || guest_command_allowed(state, line, peer_pid) {
+                            handle_line(state, line);
+                        } else {
+                            warn!("luna-control: odmowa dostępu niezaufanemu klientowi");
+                        }
+                    }
+                    return Ok(PostAction::Remove);
+                }
+
+                if buffer.len() > MAX_CONTROL_COMMAND {
+                    warn!("luna-control: polecenie przekracza limit");
+                    return Ok(PostAction::Remove);
+                }
+                Ok(PostAction::Continue)
+            },
+        )
+        .map_err(|err| io::Error::other(format!("{err:?}")))?;
+    Ok(())
+}
+
+/// Whether an untrusted (but same-UID) client may run `line`.
+///
+/// The only exception is the CSD minimize fallback: a client may minimize a
+/// window only if it is the Wayland client that owns that window, which we
+/// verify by comparing the Unix peer PID with the surface owner.
+///
+/// Czy klient spoza listy zaufania może wykonać `line`. Jedynym wyjątkiem jest
+/// fallback minimalizacji z dekoracji klienta: wolno zminimalizować tylko okno,
+/// którego powierzchnię posiada ten sam proces (porównanie PID).
+fn guest_command_allowed<BackendData: Backend>(
+    state: &SeleneState<BackendData>,
+    line: &str,
+    peer_pid: Option<i32>,
+) -> bool {
+    let Some(peer_pid) = peer_pid else {
+        return false;
+    };
+    let Some((app_id, title)) = parse_guest_minimize(line) else {
+        return false;
+    };
+    let Some(window) = state.window_by_preview(app_id, title) else {
+        return false;
+    };
+    window
+        .wl_surface()
+        .and_then(|surface| surface.client())
+        .and_then(|client| client.get_credentials(&state.display_handle).ok())
+        .map(|credentials| credentials.pid == peer_pid)
+        .unwrap_or(false)
+}
+
+/// Parses the only command an untrusted client may send: `minimize<TAB>id<TAB>title`.
+///
+/// Parsuje jedyne polecenie klienta spoza listy zaufania.
+fn parse_guest_minimize(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix("minimize")?;
+    let rest = rest.strip_prefix('\t').or_else(|| rest.strip_prefix(' '))?;
+    let (app_id, title) = rest.split_once('\t')?;
+    let title = title.trim();
+    if title.is_empty() {
+        None
+    } else {
+        Some((app_id.trim(), title))
     }
 }
 
@@ -169,10 +262,15 @@ fn handle_line<BackendData: Backend>(state: &mut SeleneState<BackendData>, line:
             info!(value = rest.trim(), "luna-control: night-light");
         }
         "output-position" => handle_output_position(state, rest.trim()),
+        "output-scale" => handle_output_scale(state, rest.trim()),
         "overview" => state.toggle_overview(),
         "overview-next" => state.overview_cycle(false),
         "overview-prev" => state.overview_cycle(true),
         "overview-activate" => state.overview_activate(),
+        // Native screen recording: `record [toggle|start|stop|region|output <name>] [audio]`.
+        //
+        // Natywne nagrywanie ekranu.
+        "record" => handle_record(state, rest.trim()),
         "screenshot" => match rest.trim() {
             "" => state.request_screenshot(),
             "all" => state.request_screenshot_all(),
@@ -251,10 +349,12 @@ fn handle_line<BackendData: Backend>(state: &mut SeleneState<BackendData>, line:
             if state.launcher_prev_focus.is_none() {
                 state.launcher_prev_focus = state.last_window_focus;
             }
+            state.launcher_open = true;
             state.focus_launcher_layer();
             info!("luna-control: launcher-opened");
         }
         "launcher-closed" => {
+            state.launcher_open = false;
             if let Some(id) = state.launcher_prev_focus.take() {
                 // Only take focus back if no new window grabbed it in the
                 // meantime (e.g. the app the user launched from the grid).
@@ -271,16 +371,38 @@ fn handle_line<BackendData: Backend>(state: &mut SeleneState<BackendData>, line:
             }
             info!("luna-control: launcher-closed");
         }
-        "output-mode" => {
-            info!(
-                value = rest.trim(),
-                "luna-control: output-mode (zmiana trybu wymaga backendu DRM)"
-            );
-        }
+        "output-mode" => handle_output_mode(state, rest.trim()),
         "outputs" | "windows" | "dmabuf" | "cursor" | "clipboard" => {
             tracing::debug!(command, "luna-control: diagnostyka");
         }
         other => warn!(other, "luna-control: nieznane polecenie"),
+    }
+}
+
+fn handle_record<BackendData: Backend>(state: &mut SeleneState<BackendData>, rest: &str) {
+    let mut parts = rest.split_whitespace();
+    let action = parts.next().unwrap_or("");
+    let mut audio = false;
+    let mut output: Option<String> = None;
+    for token in parts {
+        match token {
+            "audio" | "mic" => audio = true,
+            other => output = Some(other.to_owned()),
+        }
+    }
+    match action {
+        "" | "toggle" => state.toggle_recording(audio),
+        "start" => match output.as_deref() {
+            Some(name) => state.start_recording_output(name, audio),
+            None => state.start_recording_active(audio),
+        },
+        "stop" => state.stop_recording(),
+        "region" => state.request_record_region(audio),
+        "output" => match output.as_deref() {
+            Some(name) => state.start_recording_output(name, audio),
+            None => warn!("luna-control: record output bez nazwy"),
+        },
+        other => warn!(other, "luna-control: nieznane polecenie record"),
     }
 }
 
@@ -328,4 +450,143 @@ fn handle_output_position<BackendData: Backend>(state: &mut SeleneState<BackendD
     crate::wm::fixup_positions(state);
     state.write_monitors_snapshot();
     info!(name, x, y, "luna-control: output-position");
+}
+
+/// Zmienia tryb fizyczny wyjścia na żywo (Ustawienia → Ekran → Rozdzielczość).
+///
+/// `auto` wybiera największy tryb złącza; `1920x1080@60` dopasowuje rozmiar
+/// i odświeżanie (z tolerancją 1 Hz). Po zmianie odświeżamy warstwy i okna,
+/// bo zmienił się rozmiar logiczny wyjścia.
+///
+/// Changes an output's physical mode live; `auto` picks the largest mode.
+fn handle_output_mode<BackendData: Backend>(state: &mut SeleneState<BackendData>, rest: &str) {
+    let mut parts = rest.split_whitespace();
+    let (Some(name), Some(value)) = (parts.next(), parts.next()) else {
+        return;
+    };
+    let Some(output) = state
+        .space
+        .outputs()
+        .find(|output| output.name() == name)
+        .cloned()
+    else {
+        warn!(name, "luna-control: nie znam wyjścia");
+        return;
+    };
+    let wanted = if value == "auto" {
+        None
+    } else {
+        let Some(mode) = libluna_core::OutputMode::parse(value) else {
+            warn!(value, "luna-control: nieprawidłowy tryb");
+            return;
+        };
+        Some(WlMode {
+            size: (i32::from(mode.width), i32::from(mode.height)).into(),
+            // `OutputMode` trzyma Hz; Smithay używa mHz.
+            //
+            // `OutputMode` stores Hz; Smithay modes use millihertz.
+            refresh: i32::from(mode.refresh) * 1000,
+        })
+    };
+    let Some(applied) = state.backend_data.set_output_mode(&output, wanted) else {
+        warn!(name, value, "luna-control: zmiana trybu nie powiodła się");
+        return;
+    };
+
+    output.set_preferred(applied);
+    output.change_current_state(Some(applied), None, None, None);
+
+    // Rozmiar logiczny się zmienił — warstwy i zmaksymalizowane okna muszą
+    // dostać nowy configure.
+    //
+    // The logical size changed; layers and maximized windows need a fresh configure.
+    {
+        let mut map = layer_map_for_output(&output);
+        if map.arrange() {
+            for layer in map.layers() {
+                layer.layer_surface().send_configure();
+            }
+        }
+    }
+    crate::wm::window_manager::refit_output(state, &output);
+    state.space.refresh();
+    state.write_monitors_snapshot();
+    state.backend_data.reset_buffers(&output);
+    state.backend_data.request_repaint(&output);
+    info!(name, value, "luna-control: output-mode");
+}
+
+/// Zmienia skalę interfejsu jednego wyjścia na żywo (Ustawienia → Ekran → Skala).
+///
+/// Po zmianie trzeba rozdać nową `preferred_scale` klientom (robi to
+/// `post_repaint`), dopasować zmaksymalizowane okna i wysłać panelom configure
+/// z nowym rozmiarem logicznym.
+///
+/// Changes one output's UI scale live: re-arrange layers, refit maximized
+/// windows and request a fresh frame so clients learn the new preferred scale.
+fn handle_output_scale<BackendData: Backend>(state: &mut SeleneState<BackendData>, rest: &str) {
+    let mut parts = rest.split_whitespace();
+    let (Some(name), Some(value)) = (parts.next(), parts.next()) else {
+        return;
+    };
+    let Ok(value) = value.parse::<f64>() else {
+        warn!(value, "luna-control: nieprawidłowa skala");
+        return;
+    };
+    if !value.is_finite() || !(0.5..=4.0).contains(&value) {
+        warn!(value, "luna-control: skala poza zakresem 0.5–4.0");
+        return;
+    }
+    let Some(output) = state
+        .space
+        .outputs()
+        .find(|output| output.name() == name)
+        .cloned()
+    else {
+        warn!(name, "luna-control: nie znam wyjścia");
+        return;
+    };
+
+    output.change_current_state(None, None, Some(Scale::Fractional(value)), None);
+
+    // Warstwy (panel, dok) kotwiczą do rozmiaru logicznego wyjścia — muszą dostać
+    // nowy configure, inaczej rysują w starym rozmiarze.
+    //
+    // Layers are anchored to the output's logical size; without a fresh configure
+    // the panel keeps drawing at the old size.
+    {
+        let mut map = layer_map_for_output(&output);
+        if map.arrange() {
+            for layer in map.layers() {
+                layer.layer_surface().send_configure();
+            }
+        }
+    }
+    crate::wm::window_manager::refit_output(state, &output);
+    state.space.refresh();
+    state.write_monitors_snapshot();
+    state.backend_data.reset_buffers(&output);
+    state.backend_data.request_repaint(&output);
+    info!(name, value, "luna-control: output-scale");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_guest_minimize;
+
+    #[test]
+    fn guest_may_only_minimize() {
+        assert_eq!(
+            parse_guest_minimize("minimize\teu.luna.Iso\tOkno ISO"),
+            Some(("eu.luna.Iso", "Okno ISO"))
+        );
+        assert_eq!(
+            parse_guest_minimize("minimize  eu.luna.Iso\tOkno ISO"),
+            Some(("eu.luna.Iso", "Okno ISO"))
+        );
+        assert_eq!(parse_guest_minimize("minimized\tid\ttitle"), None);
+        assert_eq!(parse_guest_minimize("screenshot"), None);
+        assert_eq!(parse_guest_minimize("minimize\tid"), None);
+        assert_eq!(parse_guest_minimize("minimize\tid\t   "), None);
+    }
 }

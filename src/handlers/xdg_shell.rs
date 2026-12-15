@@ -42,7 +42,8 @@ use crate::{
         window::WindowElement,
         window_manager::{
             clamp_window_to_work_area, clear_fullscreen_marker, focus_window, fullscreen_target,
-            output_work_area, place_new_window, FullscreenSurface, SurfaceData,
+            output_work_area, place_new_window, remember_floating_geometry, restore_floating,
+            restore_maximized_for_grab, settle_initial_placement, FullscreenSurface, SurfaceData,
         },
     },
 };
@@ -55,12 +56,19 @@ impl<BackendData: Backend> XdgShellHandler for SeleneState<BackendData> {
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         // Pierwszą konfigurację wysyła `commit` w handlerze kompozytora.
         let window = WindowElement(Window::new_wayland_window(surface.clone()));
-        self.register_window(&window);
+        let id = self.register_window(&window);
         place_new_window(self, window.clone(), true);
+        // Placement na razie używa rozmiaru zapasowego (przed pierwszym commitem
+        // geometria to 0×0). Zapamiętujemy pozycję, żeby po commicie z prawdziwym
+        // rozmiarem wycentrować okno ponownie.
+        if let Some(location) = self.space.element_location(&window) {
+            self.pending_initial_placement.insert(id, location);
+        }
         focus_window(self, &window, smithay::utils::SERIAL_COUNTER.next_serial());
 
         compositor::add_post_commit_hook(surface.wl_surface(), |state: &mut Self, _, surface| {
             handle_toplevel_commit(&mut state.space, surface);
+            settle_initial_placement(state, surface);
         });
     }
 
@@ -306,6 +314,16 @@ impl<BackendData: Backend> XdgShellHandler for SeleneState<BackendData> {
                     return;
                 };
 
+                // Remember the floating geometry so leaving fullscreen can restore
+                // a normal window instead of keeping the fullscreen size.
+                //
+                // Zapamiętujemy geometrię pływającą, żeby wyjście z pełnego ekranu
+                // przywróciło normalne okno zamiast rozmiaru pełnoekranowego.
+                if !window.is_maximized() {
+                    remember_floating_geometry(self, &window);
+                }
+                window.set_maximized(false);
+
                 // The client may not have bound this output yet; the compositor
                 // can still decide which output hosts the fullscreen surface.
                 //
@@ -365,6 +383,16 @@ impl<BackendData: Backend> XdgShellHandler for SeleneState<BackendData> {
             .contains(xdg_toplevel::State::Fullscreen)
         {
             return;
+        }
+
+        // Restore the floating geometry remembered when entering fullscreen.
+        //
+        // Przywracamy geometrię pływającą zapamiętaną przy wejściu w pełny ekran.
+        if let Some(window) = self.window_for_surface(surface.wl_surface()) {
+            if restore_floating(self, &window) {
+                focus_window(self, &window, smithay::utils::SERIAL_COUNTER.next_serial());
+                return;
+            }
         }
 
         surface.with_pending_state(|state| {
@@ -440,6 +468,20 @@ impl<BackendData: Backend> XdgShellHandler for SeleneState<BackendData> {
                 state.states.set(xdg_toplevel::State::Maximized);
                 state.size = Some(area.size);
             });
+            // Remember the floating size only on the first maximize. A second
+            // `set_maximized` must not overwrite it with the maximized geometry.
+            //
+            // Zapamiętujemy rozmiar pływający tylko przy pierwszej maksymalizacji.
+            // Kolejne `set_maximized` nie może nadpisać go geometrią maksymalną.
+            let already_maximized = window.is_maximized()
+                || surface
+                    .current_state()
+                    .states
+                    .contains(xdg_toplevel::State::Maximized);
+            if !already_maximized {
+                remember_floating_geometry(self, &window);
+            }
+            window.set_maximized(true);
             self.space.map_element(window, area.loc, true);
         }
 
@@ -455,12 +497,17 @@ impl<BackendData: Backend> XdgShellHandler for SeleneState<BackendData> {
     }
 
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
-        if !surface
-            .current_state()
-            .states
-            .contains(xdg_toplevel::State::Maximized)
-        {
-            return;
+        // Restore the floating geometry saved before maximizing. Sending
+        // `size = None` left most Luna clients at their maximized size, so the
+        // window never appeared to shrink.
+        //
+        // Przywracamy geometrię pływającą zapamiętaną przed maksymalizacją.
+        // Wysyłanie `size = None` zostawiało klientów Luny w rozmiarze
+        // zmaksymalizowanym, więc okno wizualnie się nie zmniejszało.
+        if let Some(window) = self.window_for_surface(surface.wl_surface()) {
+            if restore_floating(self, &window) {
+                return;
+            }
         }
 
         surface.with_pending_state(|state| {
@@ -551,37 +598,22 @@ impl<BackendData: Backend> SeleneState<BackendData> {
 
                 let mut initial_window_location = self.space.element_location(&window).unwrap();
 
-                // If surface is maximized then unmaximize it
-                let current_state = surface.current_state();
-                if current_state
-                    .states
-                    .contains(xdg_toplevel::State::Maximized)
-                {
-                    surface.with_pending_state(|state| {
-                        state.states.unset(xdg_toplevel::State::Maximized);
-                        state.size = None;
-                    });
-
-                    surface.send_configure();
-
-                    // NOTE: In real compositor mouse location should be mapped to a new window size
-                    // For example, you could:
-                    // 1) transform mouse pointer position from compositor space to window space (location relative)
-                    // 2) divide the x coordinate by width of the window to get the percentage
-                    //   - 0.0 would be on the far left of the window
-                    //   - 0.5 would be in middle of the window
-                    //   - 1.0 would be on the far right of the window
-                    // 3) multiply the percentage by new window width
-                    // 4) by doing that, drag will look a lot more natural
-                    //
-                    // but for anvil needs setting location to pointer location is fine
-                    initial_window_location = start_data.location.to_i32_round();
+                // Pulling a maximized window off its title bar restores a
+                // sensible floating size (like applications launched from Luna).
+                //
+                // Odrywanie zmaksymalizowanego okna z paska tytułu przywraca
+                // rozsądny pływający rozmiar (jak aplikacje uruchamiane z Luny).
+                let restored = restore_maximized_for_grab(self, &window, start_data.location);
+                if let Some(location) = restored {
+                    initial_window_location = location;
                 }
 
                 let grab = TouchMoveSurfaceGrab {
                     start_data,
                     window,
                     initial_window_location,
+                    snap_zone: None,
+                    restore_from_maximized: restored.is_some(),
                 };
 
                 touch.set_grab(self, grab, serial);
@@ -618,38 +650,22 @@ impl<BackendData: Backend> SeleneState<BackendData> {
 
         let mut initial_window_location = self.space.element_location(&window).unwrap();
 
-        // If surface is maximized then unmaximize it
-        let current_state = surface.current_state();
-        if current_state
-            .states
-            .contains(xdg_toplevel::State::Maximized)
-        {
-            surface.with_pending_state(|state| {
-                state.states.unset(xdg_toplevel::State::Maximized);
-                state.size = None;
-            });
-
-            surface.send_configure();
-
-            // NOTE: In real compositor mouse location should be mapped to a new window size
-            // For example, you could:
-            // 1) transform mouse pointer position from compositor space to window space (location relative)
-            // 2) divide the x coordinate by width of the window to get the percentage
-            //   - 0.0 would be on the far left of the window
-            //   - 0.5 would be in middle of the window
-            //   - 1.0 would be on the far right of the window
-            // 3) multiply the percentage by new window width
-            // 4) by doing that, drag will look a lot more natural
-            //
-            // but for anvil needs setting location to pointer location is fine
-            let pos = pointer.current_location();
-            initial_window_location = (pos.x as i32, pos.y as i32).into();
+        // Pulling a maximized window off its title bar restores a sensible
+        // floating size (like applications launched from Luna).
+        //
+        // Odrywanie zmaksymalizowanego okna z paska tytułu przywraca rozsądny
+        // pływający rozmiar (jak aplikacje uruchamiane z Luny).
+        let restored = restore_maximized_for_grab(self, &window, pointer.current_location());
+        if let Some(location) = restored {
+            initial_window_location = location;
         }
 
         let grab = PointerMoveSurfaceGrab {
             start_data,
             window,
             initial_window_location,
+            snap_zone: None,
+            restore_from_maximized: restored.is_some(),
         };
 
         pointer.set_grab(self, grab, serial, Focus::Clear);

@@ -7,9 +7,12 @@ pub mod decoration;
 pub mod foreign_toplevel;
 pub mod layer_shell;
 pub mod protocols;
+pub mod screencopy;
 pub mod seat;
 pub mod workspace;
 pub mod xdg_shell;
+#[cfg(feature = "xwayland")]
+pub mod xwayland;
 
 use smithay::{
     delegate_commit_timing, delegate_compositor, delegate_data_control, delegate_data_device,
@@ -17,8 +20,10 @@ use smithay::{
     delegate_layer_shell, delegate_output, delegate_pointer_constraints, delegate_presentation,
     delegate_primary_selection, delegate_relative_pointer, delegate_seat, delegate_shm,
     delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_activation,
-    delegate_xdg_decoration, delegate_xdg_foreign, delegate_xdg_shell,
+    delegate_xdg_decoration, delegate_xdg_shell,
 };
+#[cfg(feature = "xwayland")]
+use smithay::{delegate_xwayland_keyboard_grab, delegate_xwayland_shell};
 
 use crate::state::{Backend, SeleneState};
 
@@ -35,7 +40,6 @@ delegate_relative_pointer!(@<BackendData: Backend + 'static> SeleneState<Backend
 delegate_xdg_activation!(@<BackendData: Backend + 'static> SeleneState<BackendData>);
 delegate_xdg_decoration!(@<BackendData: Backend + 'static> SeleneState<BackendData>);
 delegate_xdg_shell!(@<BackendData: Backend + 'static> SeleneState<BackendData>);
-delegate_xdg_foreign!(@<BackendData: Backend + 'static> SeleneState<BackendData>);
 delegate_layer_shell!(@<BackendData: Backend + 'static> SeleneState<BackendData>);
 delegate_presentation!(@<BackendData: Backend + 'static> SeleneState<BackendData>);
 delegate_fractional_scale!(@<BackendData: Backend + 'static> SeleneState<BackendData>);
@@ -43,3 +47,7 @@ delegate_viewporter!(@<BackendData: Backend + 'static> SeleneState<BackendData>)
 delegate_single_pixel_buffer!(@<BackendData: Backend + 'static> SeleneState<BackendData>);
 delegate_fifo!(@<BackendData: Backend + 'static> SeleneState<BackendData>);
 delegate_commit_timing!(@<BackendData: Backend + 'static> SeleneState<BackendData>);
+#[cfg(feature = "xwayland")]
+delegate_xwayland_keyboard_grab!(@<BackendData: Backend + 'static> SeleneState<BackendData>);
+#[cfg(feature = "xwayland")]
+delegate_xwayland_shell!(@<BackendData: Backend + 'static> SeleneState<BackendData>);

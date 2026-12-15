@@ -13,7 +13,7 @@ use smithay::{
     reexports::{
         calloop::Interest,
         wayland_server::{
-            protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface},
+            protocol::{wl_buffer::WlBuffer, wl_output::WlOutput, wl_surface::WlSurface},
             Client, Resource,
         },
     },
@@ -37,11 +37,19 @@ use crate::{
 };
 
 /// Zwraca stan kompozycji przypisany do klienta Waylanda.
+///
+/// Xwayland jest klientem wstawionym przez Smithaya z własnym `ClientData`
+/// (`XWaylandClientData`), więc nie ma naszego `ClientState`. Jego stan
+/// kompozycji jest przechowywany w `XWaylandClientData::compositor_state`.
 pub fn client_compositor_state_for(client: &Client) -> &CompositorClientState {
-    client
-        .get_data::<ClientState>()
-        .map(|state| &state.compositor_state)
-        .expect("klient Waylanda bez ClientState")
+    if let Some(state) = client.get_data::<ClientState>() {
+        return &state.compositor_state;
+    }
+    #[cfg(feature = "xwayland")]
+    if let Some(state) = client.get_data::<smithay::xwayland::XWaylandClientData>() {
+        return &state.compositor_state;
+    }
+    panic!("klient Waylanda bez ClientState")
 }
 
 impl<BackendData: Backend> BufferHandler for SeleneState<BackendData> {
@@ -214,7 +222,16 @@ impl<BackendData: Backend> ShmHandler for SeleneState<BackendData> {
     }
 }
 
-impl<BackendData: Backend> OutputHandler for SeleneState<BackendData> {}
+impl<BackendData: Backend> OutputHandler for SeleneState<BackendData> {
+    fn output_bound(&mut self, output: smithay::output::Output, wl_output: WlOutput) {
+        // `zwlr_screencopy_v1` receives a client's `wl_output`; remember which
+        // Selene output it points at so copy requests can find it.
+        //
+        // `zwlr_screencopy_v1` dostaje `wl_output` klienta; zapamiętujemy, na
+        // które wyjście Selene wskazuje, żeby żądania kopiowania je znalazły.
+        self.screencopy.track(output, &wl_output);
+    }
+}
 
 /// Sends the first configure to a window, popup or layer after its first commit.
 ///

@@ -144,6 +144,12 @@ pub enum KeyAction {
     /// Take a screenshot.
     /// Zrzut ekranu.
     Screenshot,
+    /// Take a screenshot immediately (no menu) — the PrintScreen key.
+    /// Natychmiastowy zrzut aktywnego ekranu (bez menu) — klawisz PrintScreen.
+    ScreenshotNow,
+    /// Start or stop screen recording (`Super+Shift+R`).
+    /// Rozpoczyna albo zatrzymuje nagrywanie ekranu (`Super+Shift+R`).
+    ToggleRecord,
 }
 
 impl Keybinds {
@@ -186,8 +192,17 @@ mod tests {
             binds.action(&mods(false, false, false, true), Keysym::Return),
             None
         );
-        assert_eq!(binds.action(&mods(false, true, false, false), Keysym::Tab), None);
-        assert_eq!(binds.action(&mods(false, false, false, true), Keysym::q), None);
-        assert_eq!(binds.action(&mods(false, false, false, true), Keysym::f), None);
+        assert_eq!(
+            binds.action(&mods(false, true, false, false), Keysym::Tab),
+            None
+        );
+        assert_eq!(
+            binds.action(&mods(false, false, false, true), Keysym::q),
+            None
+        );
+        assert_eq!(
+            binds.action(&mods(false, false, false, true), Keysym::f),
+            None
+        );
     }
 }

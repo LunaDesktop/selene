@@ -7,6 +7,7 @@ pub mod grabs;
 pub mod input;
 pub mod keybinds;
 pub mod overview;
+pub mod recording;
 pub mod rounded;
 pub mod shortcuts;
 pub mod ssd;

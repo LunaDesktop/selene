@@ -65,6 +65,11 @@ pub fn start<BackendData: Backend + 'static>(
                 loop {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            if !crate::trust::trusted_unix_peer(&stream, crate::trust::IPC_CLIENTS)
+                            {
+                                warn!("IPC Selene: odmowa dostępu niezaufanemu klientowi");
+                                continue;
+                            }
                             if let Err(err) = register_client(&data.handle, stream) {
                                 warn!(?err, "nie można zarejestrować klienta IPC");
                             }
@@ -94,11 +99,9 @@ fn register_client<BackendData: Backend + 'static>(
         .insert_source(
             Generic::new(stream, Interest::READ, Mode::Level),
             move |_, stream, data| {
-                // NoIoDrop must not be moved or dropped while the source is
-                // registered; that's the only reason we take `&mut` here.
-                //
-                // Bierzemy &mut wyłącznie po to, żeby wywołać I/O; obiektu
-                // nie wolno przenieść ani zniszczyć w trakcie.
+                // SAFETY: `NoIoDrop` nie może zostać przeniesiony ani zniszczony,
+                // dopóki źródło jest zarejestrowane. Bierzemy `&mut` tylko na czas
+                // odczytu i nie przechowujemy go poza tym wywołaniem.
                 let stream = unsafe { stream.get_mut() };
                 let mut buffer = buffer.borrow_mut();
                 let mut chunk = [0u8; 1024];
