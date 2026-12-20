@@ -1,101 +1,101 @@
 # Selene
 
-Selene to kompozytor Wayland środowiska **LunaDesktop**. Aktualna wersja jest
-zbudowana na **Smithayu 0.7** i obsługuje dwa backendy:
+Selene is the Wayland compositor for the **LunaDesktop** environment. The current version is
+built on **Smithay 0.7** and supports two backends:
 
-* **udev/DRM** — bezpośrednie DRM/KMS + GBM + EGL + libinput/libseat (TTY),
-* **winit** — okno na istniejącej sesji Wayland/X11 (testy, praca zagnieżdżona).
+* **udev/DRM** — direct DRM/KMS + GBM + EGL + libinput/libseat (TTY),
+* **winit** — a window on an existing Wayland/X11 session (testing, nested operation).
 
-## Architektura
+## Architecture
 
-| Katalog / plik | Odpowiedzialność |
+| Directory / file | Responsibility |
 | --- | --- |
-| `src/main.rs` | logger `tracing`, wybór backendu, `calloop` |
-| `src/state.rs` | `SeleneState`, `Space<Window>`, seat, focus, konfiguracja, IPC |
+| `src/main.rs` | `tracing` logger, backend selection, `calloop` |
+| `src/state.rs` | `SeleneState`, `Space<Window>`, seat, focus, configuration, IPC |
 | `src/backends/udev.rs` | DRM/KMS, GBM, EGL, `GlesRenderer`, dmabuf, explicit sync |
-| `src/backends/winit.rs` | zagnieżdżone wyjście + `OutputDamageTracker` |
+| `src/backends/winit.rs` | nested output + `OutputDamageTracker` |
 | `src/handlers/compositor.rs` | `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_output` |
 | `src/handlers/xdg_shell.rs` | `xdg_toplevel`/`xdg_popup`, move/resize, fullscreen |
-| `src/handlers/seat.rs` | `wl_seat`, `wl_data_device`, schowek, DnD, constraints |
-| `src/handlers/layer_shell.rs` | `zwlr_layer_shell_v1` (panele, doki, tła, OSD) |
-| `src/handlers/decoration.rs` | `zxdg_decoration_manager_v1` (domyślnie SSD) |
-| `src/wm/window_manager.rs` | pozycjonowanie, focus, z-order, cykl okien |
-| `src/wm/input.rs` | libinput/winit, klawiatura, mysz, touchpad, dotyk |
-| `src/wm/keybinds.rs` | skróty pulpitu |
+| `src/handlers/seat.rs` | `wl_seat`, `wl_data_device`, clipboard, DnD, constraints |
+| `src/handlers/layer_shell.rs` | `zwlr_layer_shell_v1` (panels, docks, backgrounds, OSD) |
+| `src/handlers/decoration.rs` | `zxdg_decoration_manager_v1` (SSD by default) |
+| `src/wm/window_manager.rs` | positioning, focus, z-order, window cycling |
+| `src/wm/input.rs` | libinput/winit, keyboard, mouse, touchpad, touch |
+| `src/wm/keybinds.rs` | desktop shortcuts |
 | `src/wm/grabs.rs` | `MoveSurfaceGrab`, `ResizeSurfaceGrab` |
-| `src/render.rs` | składanie klatki i miejsce na elementy UI |
-| `src/ui.rs` | pusty hook UI LunaDesktop — domyślnie bez ramki wokół okna |
-| `src/ipc.rs` | gniazdo Unix do sterowania kompozytorem |
+| `src/render.rs` | frame composition and a place for UI elements |
+| `src/ui.rs` | empty LunaDesktop UI hook — no window frame by default |
+| `src/ipc.rs` | Unix socket for controlling the compositor |
 
-## Budowanie
+## Building
 
 ```sh
 cd selene
 cargo build --release
 ```
 
-Wymagane biblioteki systemowe: `libdrm`, `libgbm`, `libEGL`, `libinput`,
+Required system libraries: `libdrm`, `libgbm`, `libEGL`, `libinput`,
 `libudev`, `libseat`, `libwayland-server`, `libxkbcommon`.
 
-## Uruchomienie
+## Running
 
 ```sh
-# na terminalu (przejmuje DRM/KMS; wymaga sesji logind lub uprawnień)
+# on a terminal (takes over DRM/KMS; requires a logind session or permissions)
 SELENE_BACKEND=udev cargo run --release
 
-# w oknie na obecnym pulpicie
+# in a window on the current desktop
 SELENE_BACKEND=winit cargo run --release
 
-# autodetekcja (TTY -> udev, sesja graficzna -> winit)
+# autodetection (TTY -> udev, graphical session -> winit)
 cargo run --release
 ```
 
-## Konfiguracja
+## Configuration
 
-| Zmienna | Domyślnie | Znaczenie |
+| Variable | Default | Meaning |
 | --- | --- | --- |
-| `SELENE_BACKEND` | `auto` | `udev`, `winit` lub `auto` |
-| `SELENE_KEYBOARD_LAYOUT` | `pl` | układ XKB |
-| `SELENE_KEYBOARD_VARIANT` | — | wariant XKB |
-| `SELENE_KEYBOARD_OPTIONS` | — | opcje XKB |
-| `SELENE_TERMINAL` | `foot`/`alacritty`/`kitty`/`wezterm` | terminal dla `Super+Enter` |
-| `SELENE_FOCUS_POLICY` | `click` | `click` lub `hover` |
-| `SELENE_SOCKET` | `$XDG_RUNTIME_DIR/selene.sock` | gniazdo IPC |
-| `SELENE_MARKER_DIR` | `$XDG_RUNTIME_DIR` | katalog markerów `luna-wayland`/`luna-outputs` (testy zagnieżdżone) |
-| `SELENE_DRM_DEVICE` | autodetekcja | np. `/dev/dri/card0` |
-| `SELENE_DISABLE_10BIT` | — | tylko formaty 8-bitowe |
-| `SELENE_DISABLE_DIRECT_SCANOUT` | — | wyłącza direct scanout |
-| `RUST_LOG` | `info` | filtr `tracing` |
+| `SELENE_BACKEND` | `auto` | `udev`, `winit` or `auto` |
+| `SELENE_KEYBOARD_LAYOUT` | `pl` | XKB layout |
+| `SELENE_KEYBOARD_VARIANT` | — | XKB variant |
+| `SELENE_KEYBOARD_OPTIONS` | — | XKB options |
+| `SELENE_TERMINAL` | `foot`/`alacritty`/`kitty`/`wezterm` | terminal for `Super+Enter` |
+| `SELENE_FOCUS_POLICY` | `click` | `click` or `hover` |
+| `SELENE_SOCKET` | `$XDG_RUNTIME_DIR/selene.sock` | IPC socket |
+| `SELENE_MARKER_DIR` | `$XDG_RUNTIME_DIR` | directory for `luna-wayland`/`luna-outputs` markers (nested tests) |
+| `SELENE_DRM_DEVICE` | autodetection | e.g. `/dev/dri/card0` |
+| `SELENE_DISABLE_10BIT` | — | 8-bit formats only |
+| `SELENE_DISABLE_DIRECT_SCANOUT` | — | disables direct scanout |
+| `RUST_LOG` | `info` | `tracing` filter |
 
-## Skróty
+## Shortcuts
 
-| Skrót | Akcja |
+| Shortcut | Action |
 | --- | --- |
 | `Super+Enter` | terminal |
-| `Super+Q` | zamknij aktywne okno |
-| `Super+F` | pełny ekran / powrót |
-| `Super+Tab` | launcher Luny (zostaje otwarty do wyboru aplikacji lub kliknięcia poza) |
-| `Alt+Tab` | przełącznik okien: karta z listą i podglądem na żywo (Enter/klik aktywuje, Esc zamyka) |
-| `Alt+Shift+Tab` | to samo, ale zaznacza ostatnio używane okno zamiast poprzedniego |
-| `Shift+Super+Tab` | poprzednie okno (szybkie przełączenie) |
-| `Super+grave` | przełącznik okien (karta z listą i podglądem na żywo; Enter/klik aktywuje, Esc zamyka) |
-| `Super+Shift+grave` | następne okno (szybkie przełączenie) |
-| `Super+L` | blokada ekranu (`luna-lock`) |
-| `Super+F12` | zrzut ekranu do `$XDG_PICTURES_DIR` / `~/Pictures` |
-| `Super+Shift+R` | nagrywanie ekranu (start/stop, H.264/MKV) do `$XDG_VIDEOS_DIR` / `~/Videos` |
-| `Super+Shift+E`, `Ctrl+Alt+Backspace` | wyjście z kompozytora |
+| `Super+Q` | close the active window |
+| `Super+F` | fullscreen / back |
+| `Super+Tab` | Luna launcher (stays open until you pick an application or click outside) |
+| `Alt+Tab` | window switcher: a card with a list and live previews (Enter/click activates, Esc closes) |
+| `Alt+Shift+Tab` | same, but selects the most recently used window instead of the previous one |
+| `Shift+Super+Tab` | previous window (quick switch) |
+| `Super+grave` | window switcher (a card with a list and live previews; Enter/click activates, Esc closes) |
+| `Super+Shift+grave` | next window (quick switch) |
+| `Super+L` | lock the screen (`luna-lock`) |
+| `Super+F12` | screenshot to `$XDG_PICTURES_DIR` / `~/Pictures` |
+| `Super+Shift+R` | screen recording (start/stop, H.264/MKV) to `$XDG_VIDEOS_DIR` / `~/Videos` |
+| `Super+Shift+E`, `Ctrl+Alt+Backspace` | exit the compositor |
 
-Większość z nich jest edytowalna w **Ustawienia → Skróty klawiszowe**
-(`~/.config/luna/shortcuts.conf`); zmiany działają bez restartu Selene.
+Most of them can be edited in **Settings → Keyboard shortcuts**
+(`~/.config/luna/shortcuts.conf`); changes take effect without restarting Selene.
 
-Skróty są przechwytywane przed wysłaniem klawisza do klienta; aktywny inhibitor
-`zwp_keyboard_shortcuts_inhibit_v1` (gry, zdalny pulpit) czasowo je wyłącza.
+Shortcuts are captured before the key is sent to the client; an active
+`zwp_keyboard_shortcuts_inhibit_v1` inhibitor (games, remote desktop) temporarily disables them.
 
 ## IPC
 
-Po starcie kompozytor tworzy gniazdo Unix (ścieżka w logu, domyślnie
-`$XDG_RUNTIME_DIR/selene.sock`). Protokół jest tekstowy, jedno polecenie
-na połączenie:
+On startup, the compositor creates a Unix socket (the path is in the log, by default
+`$XDG_RUNTIME_DIR/selene.sock`). The protocol is text-based, one command
+per connection:
 
 ```sh
 printf 'status\n'   | socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/selene.sock
@@ -105,14 +105,20 @@ printf 'close 3\n'  | socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/selene.sock
 printf 'quit\n'     | socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/selene.sock
 ```
 
-## Język kodu
+## Code language
 
-Komentarze są dwujęzyczne z założenia: angielskie przy kodzie niskopoziomowym
-(API Smithaya, DRM/EGL, rzeczy przeniesione z Anvila) i polskie przy decyzjach
-produktowych Luny (focus, skróty, IPC, UI). Moduły mają krótki nagłówek w obu
-językach, żeby dało się wejść w kod z dowolnej strony.
+Comments are bilingual by design: English next to low-level code
+(Smithay API, DRM/EGL, things ported from Anvil) and Polish next to Luna
+product decisions (focus, shortcuts, IPC, UI). Modules have a short header in both
+languages so you can get into the code from either side.
 
-## Uwagi prawne
+## Legal notes
 
-Handlery i backendy zawierają kod zaadaptowany z przykładu **Anvil** projektu
-Smithay (licencja MIT). Szczegóły w pliku [`NOTICE`](NOTICE).
+Handlers and backends contain code adapted from the **Anvil** example of the
+Smithay project (MIT license). Details in the [`NOTICE`](NOTICE) file.
+
+## Screenshots
+
+![Luna desktop running on Selene](docs/images/luna-desktop.png)
+
+![Luna OSD overlay](docs/images/luna-osd.png)
