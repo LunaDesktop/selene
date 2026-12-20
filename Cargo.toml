@@ -6,7 +6,7 @@ license = "GPL-3.0-or-later"
 rust-version = "1.80.1"
 authors = ["Patryk Szkudlarek / libLuna contributors"]
 description = "Selene — kompozytor Wayland środowiska Luna, zbudowany na Smithayu."
-# repository = "https://github.com/mijsys/selene"
+# repository = "https://github.com/LunaDesktop/selene"
 
 [workspace]
 resolver = "2"
@@ -43,11 +43,11 @@ profiling = "1"
 xkbcommon = { version = "0.8", default-features = false }
 xcursor = "0.3"
 # Tapeta pulpitu: dekodowanie PNG i skalowanie „cover" z libLuna.
-libluna-render = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-render", version = "0.0.9" }
+libluna-render = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-render", version = "0.1.0" }
 # Ikony wektorowe Luny (te same co taskbar/launcher) dla przełącznika okien.
-libluna-widgets = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-widgets", version = "0.0.9" }
+libluna-widgets = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-widgets", version = "0.1.0" }
 # Wspólne pliki konfiguracji Luny (`workspaces.conf`, `shortcuts.conf`).
-libluna-core = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-core", version = "0.0.9" }
+libluna-core = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-core", version = "0.1.0" }
 # Skaner connectorów/CRTC w backendzie udev korzysta bezpośrednio z ioctl DRM.
 drm = "0.14"
 # Weryfikacja `SO_PEERCRED` dla gniazd Unix (pid/uid klienta).
@@ -82,6 +82,7 @@ unused_dependencies = "allow"
 opt-level = 2
 
 [profile.dev]
+debug = "line-tables-only"
 opt-level = 1
 
 [profile.release]

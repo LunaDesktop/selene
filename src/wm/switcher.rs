@@ -315,7 +315,7 @@ fn render(
             icon_size,
         );
         {
-            let text_engine = renderer.text_engine();
+            let text_engine = renderer.text_layout();
             let mut paint = libluna_widgets::PaintCtx::new(&mut scene, &theme, text_engine);
             libluna_widgets::paint_icon_themed(
                 &mut paint,

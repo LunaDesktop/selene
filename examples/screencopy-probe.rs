@@ -107,7 +107,14 @@ impl Dispatch<frame::ZwlrScreencopyFrameV1, ()> for App {
                 height,
                 ..
             } => {
-                state.buffer = Some((match format { WEnum::Value(v) => v as u32, WEnum::Unknown(v) => v }, width, height))
+                state.buffer = Some((
+                    match format {
+                        WEnum::Value(v) => v as u32,
+                        WEnum::Unknown(v) => v,
+                    },
+                    width,
+                    height,
+                ))
             }
             frame::Event::Flags { .. } => {}
             frame::Event::Ready { .. } => state.ready = true,

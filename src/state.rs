@@ -439,6 +439,11 @@ pub struct SeleneState<BackendData: Backend + 'static> {
     ///
     /// Ostatnia pozycja okien ukrytych na innej przestrzeni.
     pub offscreen_locations: HashMap<WindowId, Point<i32, Logical>>,
+    /// Output locations and windows remembered across a temporary unplug.
+    ///
+    /// Położenia wyjść i okien zachowane na czas chwilowego odłączenia monitora.
+    pub output_positions: HashMap<String, Point<i32, Logical>>,
+    pub disconnected_window_locations: HashMap<WindowId, (String, Point<i32, Logical>)>,
     /// New windows waiting for the first commit that carries their real size.
     ///
     /// `new_toplevel` runs before the client's first commit, so placement sees
@@ -674,6 +679,8 @@ impl<BackendData: Backend + 'static> SeleneState<BackendData> {
             windows: HashMap::new(),
             window_workspaces: HashMap::new(),
             offscreen_locations: HashMap::new(),
+            output_positions: HashMap::new(),
+            disconnected_window_locations: HashMap::new(),
             pending_initial_placement: HashMap::new(),
             workspace_layout,
             current_workspace: 0,

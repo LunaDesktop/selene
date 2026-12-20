@@ -2,8 +2,14 @@
 //!
 //! Ładowanie motywu XCursor i wbudowana strzałka na wypadek,
 //! gdy w systemie nie ma żadnego motywu.
+//!
+//! Theme and size come from `~/.config/luna/cursor.conf` (with the active theme
+//! package's `assets.cursor_theme` as default) and can change without restart.
 
-use std::{io::Read, time::Duration};
+use std::{
+    io::Read,
+    time::{Duration, Instant, SystemTime},
+};
 
 use tracing::warn;
 use xcursor::{
@@ -16,17 +22,18 @@ static FALLBACK_CURSOR_DATA: &[u8] = include_bytes!("../resources/cursor.rgba");
 pub struct Cursor {
     icons: Vec<Image>,
     size: u32,
+    cursor_stamp: Option<SystemTime>,
+    theme_stamp: Option<SystemTime>,
+    checked: Instant,
 }
 
 impl Cursor {
     pub fn load() -> Cursor {
-        let name = std::env::var("XCURSOR_THEME")
-            .ok()
-            .unwrap_or_else(|| "default".into());
-        let size = std::env::var("XCURSOR_SIZE")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(24);
+        let settings = libluna_core::CursorSettings::load();
+        let choice = settings.effective_current();
+        libluna_core::cursor::apply_globally(&choice);
+        let name = choice.name.clone();
+        let size = choice.size;
 
         let theme = CursorTheme::load(&name);
         let icons = load_icon(&theme)
@@ -44,13 +51,39 @@ impl Cursor {
                 }]
             });
 
-        Cursor { icons, size }
+        Cursor {
+            icons,
+            size,
+            cursor_stamp: file_stamp(libluna_core::CursorSettings::config_path().as_deref()),
+            theme_stamp: file_stamp(libluna_core::ThemeSettings::config_path().as_deref()),
+            checked: Instant::now(),
+        }
+    }
+
+    /// Reloads when `cursor.conf` / `theme.conf` changed (checked max once per second).
+    pub fn refresh(&mut self) -> bool {
+        if self.checked.elapsed() < Duration::from_secs(1) {
+            return false;
+        }
+        self.checked = Instant::now();
+        let cursor_stamp = file_stamp(libluna_core::CursorSettings::config_path().as_deref());
+        let theme_stamp = file_stamp(libluna_core::ThemeSettings::config_path().as_deref());
+        if cursor_stamp == self.cursor_stamp && theme_stamp == self.theme_stamp {
+            return false;
+        }
+        *self = Cursor::load();
+        true
     }
 
     pub fn get_image(&self, scale: u32, time: Duration) -> Image {
         let size = self.size * scale;
         frame(time.as_millis() as u32, size, &self.icons)
     }
+}
+
+fn file_stamp(path: Option<&std::path::Path>) -> Option<SystemTime> {
+    path.and_then(|path| std::fs::metadata(path).ok())
+        .and_then(|meta| meta.modified().ok())
 }
 
 fn nearest_images(size: u32, images: &[Image]) -> impl Iterator<Item = &Image> {

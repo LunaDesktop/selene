@@ -1474,6 +1474,19 @@ impl<BackendData: Backend> SeleneState<BackendData> {
             InputEvent::PointerAxis { event } => self.on_pointer_axis::<B>(event),
             _ => {}
         }
+        // Input changes the cursor or focused surface; ask the output for a
+        // frame explicitly because idle outputs are damage-driven.
+        //
+        // Wejście zmienia kursor albo aktywną powierzchnię; prosimy wyjście o
+        // klatkę, bo bezczynne wyjścia rysują tylko po uszkodzeniu.
+        if let Some(output) = self
+            .space
+            .outputs()
+            .find(|output| output.name() == output_name)
+            .cloned()
+        {
+            self.backend_data.request_repaint(&output);
+        }
     }
 
     fn on_pointer_move_absolute_windowed<B: InputBackend>(
@@ -1754,6 +1767,11 @@ impl SeleneState<UdevData> {
         dh: &DisplayHandle,
         event: InputEvent<B>,
     ) {
+        let before = self
+            .space
+            .output_under(self.pointer.current_location())
+            .next()
+            .cloned();
         match event {
             InputEvent::Keyboard { event, .. } => {
                 let action = self.keyboard_key_to_action::<B>(event);
@@ -1777,6 +1795,33 @@ impl SeleneState<UdevData> {
                 self.seat.add_touch();
             }
             _ => {}
+        }
+        // The pointer may have crossed into another output: repaint both the
+        // old and the new one so the cursor is cleared where it left.
+        //
+        // Kursor mógł przejść na inne wyjście: odświeżamy stare i nowe, żeby
+        // zniknął z poprzedniego ekranu.
+        let after = self
+            .space
+            .output_under(self.pointer.current_location())
+            .next()
+            .cloned();
+        let mut outputs: Vec<Output> = Vec::new();
+        for output in [before, after].into_iter().flatten() {
+            if !outputs
+                .iter()
+                .any(|existing| existing.name() == output.name())
+            {
+                outputs.push(output);
+            }
+        }
+        if outputs.is_empty() {
+            if let Some(output) = active_output(self) {
+                outputs.push(output);
+            }
+        }
+        for output in outputs {
+            self.backend_data.request_repaint(&output);
         }
     }
 

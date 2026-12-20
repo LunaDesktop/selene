@@ -8,7 +8,7 @@
 //! Baza z Anvila, bez `libdisplay-info`; polityka okien jest już Selene.
 
 use std::{
-    collections::hash_map::HashMap,
+    collections::{hash_map::HashMap, HashSet},
     io,
     ops::Not,
     path::Path,
@@ -130,7 +130,7 @@ type UdevRenderer<'a> = MultiRenderer<
     GbmGlesBackend<GlesRenderer, DrmDeviceFd>,
 >;
 
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
 struct UdevOutputId {
     device_id: DrmNode,
     crtc: crtc::Handle,
@@ -159,6 +159,11 @@ pub struct UdevData {
     ///
     /// Uchwyt pętli do planowania natychmiastowych przerysowań bezczynnych wyjść.
     handle: LoopHandle<'static, SeleneState<UdevData>>,
+    /// Outputs waiting for an idle repaint; multiple requests coalesce into one frame.
+    ///
+    /// Wyjścia czekające na przerysowanie; wiele żądań składa się w jedną klatkę.
+    pending_repaints: HashSet<UdevOutputId>,
+    repaint_scheduled: bool,
 }
 
 impl UdevData {
@@ -221,15 +226,30 @@ impl Backend for UdevData {
                 }
             }
         }
+        // A buffer reset means the next frame must be a fresh full draw; idle
+        // DRM outputs need an explicit repaint request.
+        //
+        // Reset buforów wymaga świeżej pełnej klatki — bezczynne wyjście DRM
+        // trzeba o to poprosić jawnie.
+        self.request_repaint(output);
     }
 
     fn request_repaint(&mut self, output: &Output) {
         let Some(id) = output.user_data().get::<UdevOutputId>().copied() else {
             return;
         };
+        if !self.pending_repaints.insert(id) || self.repaint_scheduled {
+            return;
+        }
+        self.repaint_scheduled = true;
         let handle = self.handle.clone();
         let _ = handle.insert_idle(move |data| {
-            data.render(id.device_id, Some(id.crtc), data.clock.now());
+            data.backend_data.repaint_scheduled = false;
+            let pending: Vec<UdevOutputId> = data.backend_data.pending_repaints.drain().collect();
+            let now = data.clock.now();
+            for id in pending {
+                data.render(id.device_id, Some(id.crtc), now);
+            }
         });
     }
 
@@ -348,6 +368,8 @@ pub fn run_udev(config: SeleneConfig) -> Result<(), Box<dyn std::error::Error>> 
         debug_flags: DebugFlags::empty(),
         keyboards: Vec::new(),
         handle: event_loop.handle(),
+        pending_repaints: HashSet::new(),
+        repaint_scheduled: false,
     };
     let mut state = SeleneState::init(display, event_loop.handle(), data, config, true);
 
@@ -1096,7 +1118,7 @@ impl SeleneState<UdevData> {
 
             let (phys_w, phys_h) = connector.size().unwrap_or((0, 0));
             let output = Output::new(
-                output_name,
+                output_name.clone(),
                 PhysicalProperties {
                     size: (phys_w as i32, phys_h as i32).into(),
                     subpixel: connector.subpixel().into(),
@@ -1109,7 +1131,14 @@ impl SeleneState<UdevData> {
             let x = self.space.outputs().fold(0, |acc, o| {
                 acc + self.space.output_geometry(o).unwrap().size.w
             });
-            let position = (x, 0).into();
+            // Prefer a saved physical layout, then the position remembered during
+            // a temporary unplug, and only then append the output horizontally.
+            // Dzięki temu ponowne podłączenie nie resetuje układu monitorów.
+            let saved_position = libluna_core::display::DisplaySettings::load()
+                .position_for(&output_name)
+                .map(|(x, y)| (x, y).into())
+                .or_else(|| self.output_positions.get(&output_name).copied());
+            let position = saved_position.unwrap_or_else(|| (x, 0).into());
 
             // Skala UI: `SELENE_SCALE` (nadpisanie do testów) → `displays.conf`
             // (Ustawienia → Ekran) → 1.0.
@@ -1129,6 +1158,24 @@ impl SeleneState<UdevData> {
                 output.add_mode(WlMode::from(*mode));
             }
             self.space.map_output(&output, position);
+            self.output_positions
+                .insert(output.name().to_owned(), position);
+
+            // Reattach windows that were moved to the surviving output while
+            // this connector was absent.
+            let output_name = output.name().to_owned();
+            let restore: Vec<_> = self
+                .disconnected_window_locations
+                .iter()
+                .filter(|(_, (name, _))| name == &output_name)
+                .map(|(id, (_, location))| (*id, *location))
+                .collect();
+            for (id, location) in restore {
+                if let Some(window) = self.windows.get(&id).cloned() {
+                    self.space.map_element(window, location, false);
+                }
+                self.disconnected_window_locations.remove(&id);
+            }
 
             output.user_data().insert_if_missing(|| UdevOutputId {
                 crtc,
@@ -1268,6 +1315,26 @@ impl SeleneState<UdevData> {
                 .cloned();
 
             if let Some(output) = output {
+                // Save the complete topology before removing the output. Windows
+                // are temporarily placed by fixup_positions, then restored to
+                // these absolute locations when the same connector returns.
+                for current in self.space.outputs() {
+                    if let Some(geometry) = self.space.output_geometry(current) {
+                        self.output_positions
+                            .insert(current.name().to_owned(), geometry.loc);
+                    }
+                }
+                let output_name = output.name().to_owned();
+                for window in self.space.elements().cloned().collect::<Vec<_>>() {
+                    if self.space.outputs_for_element(&window).contains(&output) {
+                        if let (Some(id), Some(location)) =
+                            (window.id(), self.space.element_location(&window))
+                        {
+                            self.disconnected_window_locations
+                                .insert(id, (output_name.clone(), location));
+                        }
+                    }
+                }
                 self.space.unmap_output(&output);
             }
         }
@@ -1287,6 +1354,17 @@ impl SeleneState<UdevData> {
             // wyjścia nie jest tu potrzebna.
             &DrmOutputRenderElements::default(),
         );
+
+        // Keep the session usable on the remaining output, without forgetting
+        // where windows belonged on the disconnected connector.
+        crate::wm::fixup_positions(self);
+        // `fixup_positions` deliberately compacts the remaining outputs to the
+        // active desktop, so windows are visible while the connector is absent.
+        // Their original output positions remain in `output_positions` and are
+        // restored only when that connector comes back.
+        //
+        // `fixup_positions` celowo zwija pozostałe wyjścia do aktywnego pulpitu;
+        // zapisane pozycje wrócą dopiero po ponownym podłączeniu.
 
         // The output left `Space`; refresh the Settings snapshot.
         //
@@ -1641,6 +1719,7 @@ impl SeleneState<UdevData> {
         // Load the cursor at the integer (ceil) scale and tag the buffer with it:
         // at 125% a 2× source is downsampled to 1.25× instead of upscaling 1×.
         let cursor_scale = output.current_scale().integer_scale().max(1);
+        self.backend_data.pointer_image.refresh();
         let frame = self
             .backend_data
             .pointer_image
@@ -1738,7 +1817,11 @@ impl SeleneState<UdevData> {
             Ok((has_rendered, states)) => {
                 let dmabuf_feedback = surface.dmabuf_feedback.clone();
                 self.post_repaint(&output, frame_target, dmabuf_feedback, &states);
-                !has_rendered
+                // A clean frame is already on screen. Do not poll the DRM
+                // output at refresh rate when there is no damage; the next
+                // commit/input action calls `request_repaint` explicitly.
+                let _ = has_rendered;
+                false
             }
             Err(err) => {
                 warn!("Error during rendering: {:#?}", err);
@@ -1776,9 +1859,8 @@ impl SeleneState<UdevData> {
                 None => return,
             };
 
-            // If reschedule is true we either hit a temporary failure or more likely rendering
-            // did not cause any damage on the output. In this case we just re-schedule a repaint
-            // after approx. one frame to re-test for damage.
+            // Retry only temporary backend failures, or keep the output alive
+            // while recording. A clean idle frame does not need polling.
             let next_frame_target =
                 frame_target + Duration::from_millis(1_000_000 / output_refresh as u64);
             let reschedule_timeout =

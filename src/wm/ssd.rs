@@ -345,7 +345,7 @@ fn render_header_image(
     // gdy motyw/preferencja wskazuje styl „Colorful”.
     let mut theme = *theme;
     theme.decorations = style;
-    let mut ctx = PaintCtx::new(&mut scene, &theme, renderer.text_engine());
+    let mut ctx = PaintCtx::new(&mut scene, &theme, renderer.text_layout());
     let header = WidgetHeaderBar::new()
         .title(title.to_owned())
         .title_align(TitleAlign::Start)

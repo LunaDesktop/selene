@@ -213,6 +213,40 @@ impl<BackendData: Backend> CompositorHandler for SeleneState<BackendData> {
         if let Some(output) = layer_output {
             crate::wm::window_manager::refit_output(self, &output);
         }
+
+        // A commit changes what is visible. The DRM backend no longer polls an
+        // idle output, so explicitly request a frame for every output showing
+        // this surface (including subsurfaces and popups via the root surface).
+        //
+        // Commit zmienia zawartość widoczną na ekranie. Backend DRM nie odpytuje
+        // bezczynnego wyjścia, więc jawnie zamawiamy klatkę na wyjściach,
+        // na których ta powierzchnia jest pokazywana.
+        let root = {
+            let mut root = surface.clone();
+            while let Some(parent) = get_parent(&root) {
+                root = parent;
+            }
+            root
+        };
+        let mut outputs = if let Some(window) = self.window_for_surface(&root) {
+            self.space.outputs_for_element(&window)
+        } else {
+            self.space
+                .outputs()
+                .filter(|output| {
+                    layer_map_for_output(output)
+                        .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+                        .is_some()
+                })
+                .cloned()
+                .collect()
+        };
+        if outputs.is_empty() {
+            outputs = self.space.outputs().cloned().collect();
+        }
+        for output in outputs {
+            self.backend_data.request_repaint(&output);
+        }
     }
 }
 
