@@ -358,12 +358,14 @@ pub struct SurfaceData {
 ///
 /// Aktywne wyjście — to pod kursorem, a jak nie ma, to pierwsze.
 pub fn active_output<B: Backend + 'static>(state: &SeleneState<B>) -> Option<Output> {
-    state
+    if let Some(output) = state
         .space
         .output_under(state.pointer.current_location())
         .next()
-        .or_else(|| state.space.outputs().next())
-        .cloned()
+    {
+        return Some(output.clone());
+    }
+    state.primary_output()
 }
 
 /// Centres `size` in `work_area`, adding a cascade offset.
@@ -636,7 +638,7 @@ pub fn toggle_fullscreen<B: Backend + 'static>(state: &mut SeleneState<B>, windo
         .outputs_for_element(window)
         .into_iter()
         .next()
-        .or_else(|| state.space.outputs().next().cloned())
+        .or_else(|| state.primary_output())
     else {
         return;
     };
@@ -700,7 +702,7 @@ pub fn toggle_maximized<B: Backend + 'static>(state: &mut SeleneState<B>, window
         .outputs_for_element(window)
         .into_iter()
         .next()
-        .or_else(|| state.space.outputs().next().cloned())
+        .or_else(|| state.primary_output())
     else {
         return;
     };
@@ -885,7 +887,7 @@ pub fn snap_window_to_zone<B: Backend + 'static>(
         .outputs_for_element(window)
         .into_iter()
         .next()
-        .or_else(|| state.space.outputs().next().cloned())
+        .or_else(|| state.primary_output())
     else {
         return;
     };
@@ -973,7 +975,7 @@ pub fn restore_maximized_for_grab<B: Backend + 'static>(
         .outputs_for_element(window)
         .into_iter()
         .next()
-        .or_else(|| state.space.outputs().next().cloned())?;
+        .or_else(|| state.primary_output())?;
     let area = output_work_area(state, &output).or_else(|| state.space.output_geometry(&output))?;
     let size = window
         .restore_geometry()
@@ -1045,7 +1047,7 @@ pub fn restore_floating<B: Backend + 'static>(
         .outputs_for_element(window)
         .into_iter()
         .next()
-        .or_else(|| state.space.outputs().next().cloned())
+        .or_else(|| state.primary_output())
     else {
         return false;
     };
@@ -1201,22 +1203,15 @@ pub fn cycle_focus<B: Backend + 'static>(state: &mut SeleneState<B>, backward: b
     focus_window(state, &next, SERIAL_COUNTER.next_serial());
 }
 
-/// Re-lays the space after a mode/output change: moves orphaned windows to the
-/// active output and arranges the layer maps.
+/// Re-lays the space after a mode/output change: arranges the layer maps and
+/// moves orphaned windows to the active output. Output positions are kept — by
+/// the saved layout from Settings — so dragging screens is not undone here.
 ///
-/// Naprawia układ po zmianie trybu/wyjścia — przenosi osierocone
-/// okna i porządkuje warstwy.
+/// Naprawia układ po zmianie trybu/wyjścia — porządkuje warstwy i przenosi
+/// osierocone okna, ale nie zmienia pozycji ekranów (te zapisują Ustawienia).
 pub fn fixup_positions<B: Backend + 'static>(state: &mut SeleneState<B>) {
-    let mut offset: smithay::utils::Point<i32, Logical> = (0, 0).into();
     for output in state.space.outputs().cloned().collect::<Vec<_>>() {
-        let size = state
-            .space
-            .output_geometry(&output)
-            .map(|geometry| geometry.size)
-            .unwrap_or_else(|| Size::from((0, 0)));
-        state.space.map_output(&output, offset);
         layer_map_for_output(&output).arrange();
-        offset.x += size.w;
     }
 
     // Maximized windows follow the work area instead of being treated as orphans.
@@ -1264,6 +1259,25 @@ pub fn fixup_positions<B: Backend + 'static>(state: &mut SeleneState<B>) {
 
     for window in orphans {
         place_new_window(state, window, false);
+    }
+}
+
+/// Packs outputs into a horizontal row starting at the origin. Used after a
+/// connector disappears so the remaining screen is visible at (0,0); the saved
+/// layout is restored when the connector comes back.
+///
+/// Układa pozostałe wyjścia poziomo od (0,0) — po odłączeniu ekranu;
+/// zapisany układ wraca po ponownym podłączeniu.
+pub fn compact_outputs<B: Backend + 'static>(state: &mut SeleneState<B>) {
+    let mut offset: smithay::utils::Point<i32, Logical> = (0, 0).into();
+    for output in state.space.outputs().cloned().collect::<Vec<_>>() {
+        let size = state
+            .space
+            .output_geometry(&output)
+            .map(|geometry| geometry.size)
+            .unwrap_or_else(|| Size::from((0, 0)));
+        state.space.map_output(&output, offset);
+        offset.x += size.w;
     }
 }
 

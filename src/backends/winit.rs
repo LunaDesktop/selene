@@ -357,6 +357,7 @@ pub fn run_winit(config: SeleneConfig) -> Result<(), Box<dyn std::error::Error>>
             // mutowalnie; oba obiekty są małe, a dzięki temu pożyczenia się nie gryzą.
             let overview_state = state.overview.clone();
             let overview_view = overview_state.as_ref().filter(|view| view.output == output);
+            let unresponsive_dialog = state.unresponsive.dialog.clone();
             let screenshot_job = state
                 .screenshot_jobs
                 .iter()
@@ -472,6 +473,7 @@ pub fn run_winit(config: SeleneConfig) -> Result<(), Box<dyn std::error::Error>>
                         state.focused_window,
                         &output,
                         state.snap_preview,
+                        unresponsive_dialog.as_ref(),
                         renderer,
                     ),
                     overview_view,

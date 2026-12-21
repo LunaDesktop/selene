@@ -11,6 +11,7 @@
 use smithay::{
     backend::renderer::{
         element::{
+            memory::MemoryRenderBufferRenderElement,
             solid::{SolidColorBuffer, SolidColorRenderElement},
             Kind,
         },
@@ -23,13 +24,21 @@ use smithay::{
 
 use crate::{
     render::CustomRenderElements,
-    wm::{WindowElement, WindowId},
+    wm::{
+        unresponsive::{self, UnresponsiveDialog},
+        WindowElement, WindowId,
+    },
 };
 
 /// Border of the snap target.
 ///
 /// Obramowanie celu przyciągania.
 const SNAP_BORDER: Color32F = Color32F::new(0.55, 0.78, 1.0, 1.0);
+
+/// Dim laid over the output behind the "not responding" dialog.
+///
+/// Przygaszenie całego wyjścia pod oknem „aplikacja nie odpowiada”.
+const DIALOG_DIM: Color32F = Color32F::new(0.02, 0.025, 0.04, 0.55);
 
 /// Logical overlap test between two global rectangles.
 ///
@@ -146,16 +155,53 @@ pub fn ui_elements<R>(
     _focused: Option<WindowId>,
     output: &Output,
     snap_preview: Option<Rectangle<i32, Logical>>,
-    _renderer: &mut R,
+    unresponsive: Option<&UnresponsiveDialog>,
+    renderer: &mut R,
 ) -> Vec<CustomRenderElements<R>>
 where
     R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Clone + Send + 'static,
 {
     let Some(area) = space.output_geometry(output) else {
         return Vec::new();
     };
     let scale = output.current_scale().fractional_scale();
     let mut out = Vec::new();
+
+    // Modal "application is not responding" dialog: the panel buffer goes on
+    // top of the dim, and both sit above the windows (below the cursor, which
+    // is added by the backend before `ui_elements`).
+    //
+    // Modalne okno „aplikacja nie odpowiada”: bufor panelu leży nad
+    // przygaszeniem, a oba nad oknami (pod kursorem, który backend dodaje
+    // przed `ui_elements`).
+    if let Some(dialog) = unresponsive.filter(|dialog| dialog.output == *output) {
+        if let Some((buffer, panel)) = unresponsive::dialog_buffer(dialog, area, scale) {
+            let physical = (panel.loc - area.loc).to_physical_precise_round(scale);
+            let src = Rectangle::<f64, Logical>::from_size(
+                (
+                    (panel.size.w as f64 * scale).round(),
+                    (panel.size.h as f64 * scale).round(),
+                )
+                    .into(),
+            );
+            match MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                physical,
+                &buffer,
+                Some(1.0),
+                Some(src),
+                Some(panel.size),
+                Kind::Unspecified,
+            ) {
+                Ok(element) => out.push(CustomRenderElements::Wallpaper(element)),
+                Err(err) => {
+                    tracing::warn!(?err, "nie można wgrać okna dialogu zawieszonej aplikacji")
+                }
+            }
+        }
+        push_rect(&mut out, area, area, scale, DIALOG_DIM);
+    }
 
     // Snap preview: a bright outline where the window will land. It is drawn
     // over the dragged window, so a fill would tint its content.

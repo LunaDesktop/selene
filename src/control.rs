@@ -259,9 +259,20 @@ fn handle_line<BackendData: Backend>(state: &mut SeleneState<BackendData>, line:
             info!(value = rest.trim(), "luna-control: power-saver");
         }
         "night-light" => {
-            info!(value = rest.trim(), "luna-control: night-light");
+            if let Ok(percent) = rest.trim().parse::<u8>() {
+                let percent = percent.min(100);
+                state.night_light = percent;
+                let applied = state.backend_data.set_night_light(percent);
+                info!(percent, applied, "luna-control: night-light");
+            } else {
+                warn!(
+                    value = rest.trim(),
+                    "luna-control: night-light: nieprawidłowa wartość"
+                );
+            }
         }
         "output-position" => handle_output_position(state, rest.trim()),
+        "output-primary" => handle_output_primary(state, rest.trim()),
         "output-scale" => handle_output_scale(state, rest.trim()),
         "overview" => state.toggle_overview(),
         "overview-next" => state.overview_cycle(false),
@@ -352,6 +363,14 @@ fn handle_line<BackendData: Backend>(state: &mut SeleneState<BackendData>, line:
             state.launcher_open = true;
             state.focus_launcher_layer();
             info!("luna-control: launcher-opened");
+        }
+        "panel-popup-opened" => {
+            state.panel_popup_open = true;
+            info!("luna-control: panel-popup-opened");
+        }
+        "panel-popup-closed" => {
+            state.panel_popup_open = false;
+            info!("luna-control: panel-popup-closed");
         }
         "launcher-closed" => {
             state.launcher_open = false;
@@ -447,9 +466,36 @@ fn handle_output_position<BackendData: Backend>(state: &mut SeleneState<BackendD
         return;
     };
     state.space.map_output(&output, (x, y));
+    // Keep the saved layout — only re-arrange layers and clamp windows.
     crate::wm::fixup_positions(state);
     state.write_monitors_snapshot();
     info!(name, x, y, "luna-control: output-position");
+}
+
+/// Marks an output as the primary screen (panel, launcher, new windows).
+///
+/// `auto` clears the saved choice so the first output is used again.
+fn handle_output_primary<BackendData: Backend>(state: &mut SeleneState<BackendData>, name: &str) {
+    let mut settings = libluna_core::display::DisplaySettings::load();
+    if name.eq_ignore_ascii_case("auto") || name.is_empty() {
+        settings.set_primary(None);
+    } else {
+        let Some(output) = state
+            .space
+            .outputs()
+            .find(|output| output.name() == name)
+            .cloned()
+        else {
+            warn!(name, "luna-control: nie znam wyjścia");
+            return;
+        };
+        settings.set_primary(Some(output.name().as_str()));
+    }
+    if let Err(err) = settings.save() {
+        warn!(?err, "luna-control: nie udało się zapisać primary");
+    }
+    state.write_monitors_snapshot();
+    info!(name, "luna-control: output-primary");
 }
 
 /// Zmienia tryb fizyczny wyjścia na żywo (Ustawienia → Ekran → Rozdzielczość).
@@ -511,6 +557,9 @@ fn handle_output_mode<BackendData: Backend>(state: &mut SeleneState<BackendData>
     crate::wm::window_manager::refit_output(state, &output);
     state.space.refresh();
     state.write_monitors_snapshot();
+    // Zmiana trybu może zresetować LUT gamma — nakładamy nocną korektę ponownie.
+    let night = state.night_light;
+    state.backend_data.set_night_light(night);
     state.backend_data.reset_buffers(&output);
     state.backend_data.request_repaint(&output);
     info!(name, value, "luna-control: output-mode");

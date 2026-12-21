@@ -288,6 +288,42 @@ impl Backend for UdevData {
         Some(WlMode::from(target))
     }
 
+    fn set_night_light(&mut self, percent: u8) -> bool {
+        let strength = f64::from(percent.min(100)) / 100.0;
+        let mut applied = false;
+        for backend in self.backends.values() {
+            let device = backend.drm_output_manager.device();
+            for &crtc in backend.surfaces.keys() {
+                let Ok(info) = device.get_crtc(crtc) else {
+                    continue;
+                };
+                let size = info.gamma_length();
+                if size == 0 {
+                    continue;
+                }
+                let (red, green, blue) = gamma_ramp(size, strength);
+                if device.set_gamma(crtc, &red, &green, &blue).is_ok() {
+                    applied = true;
+                } else {
+                    warn!(?crtc, "night light: nie udało się ustawić gamma");
+                }
+            }
+        }
+        applied
+    }
+
+    fn supports_night_light(&self) -> bool {
+        self.backends.values().any(|backend| {
+            let device = backend.drm_output_manager.device();
+            backend.surfaces.keys().any(|&crtc| {
+                device
+                    .get_crtc(crtc)
+                    .map(|info| info.gamma_length() > 0)
+                    .unwrap_or(false)
+            })
+        })
+    }
+
     fn early_import(&mut self, surface: &wl_surface::WlSurface) {
         if let Err(err) = self.gpus.early_import(self.primary_gpu, surface) {
             warn!("Early buffer import failed: {}", err);
@@ -1273,10 +1309,14 @@ impl SeleneState<UdevData> {
             });
         }
 
+        // Nowe wyjście dostaje zapisaną korektę gamma (night light).
+        let night = self.night_light;
+        self.backend_data.set_night_light(night);
+
         // The new output is in `Space`; refresh the snapshot read by Settings.
         //
         // Nowe wyjście jest już w `Space`; odświeżamy migawkę dla Ustawień.
-        self.write_monitors_snapshot();
+        self.write_session_markers();
     }
 
     fn connector_disconnected(
@@ -1357,13 +1397,14 @@ impl SeleneState<UdevData> {
 
         // Keep the session usable on the remaining output, without forgetting
         // where windows belonged on the disconnected connector.
+        crate::wm::compact_outputs(self);
         crate::wm::fixup_positions(self);
-        // `fixup_positions` deliberately compacts the remaining outputs to the
+        // `compact_outputs` deliberately packs the remaining outputs to the
         // active desktop, so windows are visible while the connector is absent.
         // Their original output positions remain in `output_positions` and are
         // restored only when that connector comes back.
         //
-        // `fixup_positions` celowo zwija pozostałe wyjścia do aktywnego pulpitu;
+        // `compact_outputs` celowo zwija pozostałe wyjścia do aktywnego pulpitu;
         // zapisane pozycje wrócą dopiero po ponownym podłączeniu.
 
         // The output left `Space`; refresh the Settings snapshot.
@@ -1408,7 +1449,7 @@ impl SeleneState<UdevData> {
             }
         }
 
-        // fixup window coordinates
+        // Keep the saved layout (positions from Settings) and fix window coordinates.
         crate::wm::fixup_positions(self);
         self.write_session_markers();
     }
@@ -1447,6 +1488,7 @@ impl SeleneState<UdevData> {
             debug!("Dropping device");
         }
 
+        crate::wm::compact_outputs(self);
         crate::wm::fixup_positions(self);
     }
 
@@ -1762,6 +1804,7 @@ impl SeleneState<UdevData> {
 
         let overview_state = self.overview.clone();
         let overview_view = overview_state.as_ref().filter(|view| view.output == output);
+        let unresponsive_dialog = self.unresponsive.dialog.clone();
         let screenshot_job = self
             .screenshot_jobs
             .iter()
@@ -1802,6 +1845,7 @@ impl SeleneState<UdevData> {
             self.focused_window,
             self.snap_preview,
             overview_view,
+            unresponsive_dialog.as_ref(),
             screenshot_job
                 .as_ref()
                 .map(|job| (job.path.as_path(), job.crop)),
@@ -1901,6 +1945,7 @@ fn render_surface<'a>(
     focused_window: Option<WindowId>,
     snap_preview: Option<Rectangle<i32, Logical>>,
     overview: Option<&crate::wm::OverviewState>,
+    unresponsive: Option<&crate::wm::unresponsive::UnresponsiveDialog>,
     screenshot: Option<(&std::path::Path, Option<Rectangle<i32, Physical>>)>,
     region: Option<&crate::state::RegionSelect>,
     preview: Option<(u64, &std::path::Path, &WindowElement)>,
@@ -1986,7 +2031,14 @@ fn render_surface<'a>(
         output,
         space,
         custom_elements,
-        ui::ui_elements(space, focused_window, output, snap_preview, renderer),
+        ui::ui_elements(
+            space,
+            focused_window,
+            output,
+            snap_preview,
+            unresponsive,
+            renderer,
+        ),
         overview,
         region,
         renderer,
@@ -2075,4 +2127,54 @@ fn ui_scale(output: &str) -> Option<OutputScale> {
     from_env
         .or_else(|| libluna_core::display::DisplaySettings::load().scale_for(output))
         .map(OutputScale::Fractional)
+}
+
+/// Buduje neutralną lub ciepłą rampę gamma (`size` wpisów na kanał).
+///
+/// `strength` = 0 daje idealną przekątną (brak zmiany kolorów), a 1 najmocniej
+/// tłumi kanał niebieski. Wartości mają pełny zakres 16 bitów na kanał.
+fn gamma_ramp(size: u32, strength: f64) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
+    let n = size as usize;
+    let mut red = vec![0u16; n];
+    let mut green = vec![0u16; n];
+    let mut blue = vec![0u16; n];
+    if n == 0 {
+        return (red, green, blue);
+    }
+    let strength = strength.clamp(0.0, 1.0);
+    let last = (n - 1).max(1) as f64;
+    for i in 0..n {
+        let level = i as f64 / last * 65535.0;
+        red[i] = level.round() as u16;
+        green[i] = (level * (1.0 - 0.10 * strength)).round() as u16;
+        blue[i] = (level * (1.0 - 0.38 * strength)).round() as u16;
+    }
+    (red, green, blue)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gamma_ramp;
+
+    #[test]
+    fn neutral_gamma_is_identity() {
+        let (r, g, b) = gamma_ramp(256, 0.0);
+        assert_eq!(r, g);
+        assert_eq!(g, b);
+        assert_eq!(r[0], 0);
+        assert_eq!(r[255], 65535);
+    }
+
+    #[test]
+    fn warm_gamma_reduces_blue_most() {
+        let (r, g, b) = gamma_ramp(256, 0.6);
+        assert_eq!(r[0], 0);
+        assert_eq!(r[255], 65535);
+        assert!(b[128] < g[128], "niebieski powinien być najciemniejszy");
+        assert!(
+            g[128] <= r[128],
+            "zielony nie powinien przebijać czerwonego"
+        );
+        assert!(b[255] < 65535);
+    }
 }

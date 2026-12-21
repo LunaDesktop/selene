@@ -1,6 +1,6 @@
 [package]
 name = "selene"
-version = "0.0.19"
+version = "0.5.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 rust-version = "1.80.1"
@@ -43,15 +43,15 @@ profiling = "1"
 xkbcommon = { version = "0.8", default-features = false }
 xcursor = "0.3"
 # Tapeta pulpitu: dekodowanie PNG i skalowanie „cover" z libLuna.
-libluna-render = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-render", version = "0.1.0" }
+libluna-render = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-render", version = "0.5.0" }
 # Ikony wektorowe Luny (te same co taskbar/launcher) dla przełącznika okien.
-libluna-widgets = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-widgets", version = "0.1.0" }
+libluna-widgets = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-widgets", version = "0.5.0" }
 # Wspólne pliki konfiguracji Luny (`workspaces.conf`, `shortcuts.conf`).
-libluna-core = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-core", version = "0.1.0" }
+libluna-core = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-core", version = "0.5.0" }
 # Skaner connectorów/CRTC w backendzie udev korzysta bezpośrednio z ioctl DRM.
 drm = "0.14"
 # Weryfikacja `SO_PEERCRED` dla gniazd Unix (pid/uid klienta).
-rustix = { version = "0.38", features = ["net", "time"] }
+rustix = { version = "0.38", features = ["net", "time", "process"] }
 
 [features]
 # Backendy są zawsze kompilowane, ale flagi pozwalają zostawić zgodność

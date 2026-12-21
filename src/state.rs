@@ -498,6 +498,10 @@ pub struct SeleneState<BackendData: Backend + 'static> {
     ///
     /// Czy launcher powłoki jest aktualnie otwarty.
     pub launcher_open: bool,
+    /// Whether any panel popup (Quick Panel, Wi-Fi, calendar…) is open.
+    ///
+    /// Czy dowolny popup panelu powłoki (Quick Panel, Wi-Fi, kalendarz…) jest otwarty.
+    pub panel_popup_open: bool,
     /// Last window that received keyboard focus, even if a layer has it now.
     ///
     /// Ostatnie okno z focusem klawiatury, nawet jeśli teraz ma go warstwa.
@@ -523,6 +527,14 @@ pub struct SeleneState<BackendData: Backend + 'static> {
     ///
     /// Cooldown po otwarciu przełącznika, żeby nie odpalał się w szybkiej pętli.
     pub switcher_cooldown_until: Option<std::time::Instant>,
+    /// Current night-light strength (0–100), re-applied after mode changes.
+    ///
+    /// Aktualna siła night lightu (0–100), nakładana ponownie po zmianie trybu.
+    pub night_light: u8,
+    /// Frozen xdg clients and the "not responding" dialog.
+    ///
+    /// Zawieszeni klienci xdg i okno „aplikacja nie odpowiada”.
+    pub unresponsive: crate::wm::unresponsive::UnresponsiveState,
 }
 
 impl<BackendData: Backend + 'static> SeleneState<BackendData> {
@@ -694,13 +706,17 @@ impl<BackendData: Backend + 'static> SeleneState<BackendData> {
             region_select: None,
             launcher_prev_focus: None,
             launcher_open: false,
+            panel_popup_open: false,
             last_window_focus: None,
             corner_armed: None,
             corner_timer: None,
             pointer_location: None,
             snap_preview: None,
             switcher_cooldown_until: None,
+            night_light: libluna_core::DisplaySettings::load().night_light,
+            unresponsive: crate::wm::unresponsive::UnresponsiveState::default(),
         };
+        state.schedule_unresponsive_poll();
         state.write_session_markers();
         state
     }
@@ -813,6 +829,30 @@ impl<BackendData: Backend + 'static> SeleneState<BackendData> {
         }
     }
 
+    /// Primary output: connector saved in `displays.conf` (`primary = …`),
+    /// falling back to the first output. Used for the panel, launcher and new
+    /// windows when the pointer is not over any output.
+    ///
+    /// Główne wyjście: złącze zapisane w `displays.conf`, a gdy go brak — pierwsze.
+    pub fn primary_output(&self) -> Option<Output> {
+        let settings = libluna_core::display::DisplaySettings::load();
+        if let Some(name) = settings.primary() {
+            if let Some(output) = self.space.outputs().find(|output| output.name() == name) {
+                return Some(output.clone());
+            }
+        }
+        // No saved choice: leftmost screen (same order as the Settings list).
+        let mut outputs: Vec<Output> = self.space.outputs().cloned().collect();
+        outputs.sort_by_key(|output| output.name().to_owned());
+        outputs.sort_by_key(|output| {
+            self.space
+                .output_geometry(output)
+                .map(|geometry| geometry.loc.x)
+                .unwrap_or(0)
+        });
+        outputs.into_iter().next()
+    }
+
     pub fn write_session_markers(&self) {
         let Some(runtime) = marker_dir() else {
             return;
@@ -824,6 +864,8 @@ impl<BackendData: Backend + 'static> SeleneState<BackendData> {
             runtime.join("luna-outputs"),
             format!("{}\n", self.space.outputs().count()),
         );
+        let gamma = self.backend_data.supports_night_light();
+        let _ = std::fs::write(runtime.join("luna-gamma"), if gamma { "1" } else { "0" });
         self.write_monitors_snapshot();
     }
 
@@ -849,11 +891,13 @@ impl<BackendData: Backend + 'static> SeleneState<BackendData> {
                 .round()
                 .clamp(0.0, u16::MAX as f64)) as u16
         };
-        let mut text = String::from("# luna-monitors: nazwa|szer|wys|hz|x|y|skala|tryby\n");
+        let mut text = String::from("# luna-monitors: nazwa|szer|wys|hz|x|y|skala|tryby|glowny\n");
+        let primary = self.primary_output().map(|output| output.name().to_owned());
         for output in self.space.outputs() {
             let Some(mode) = output.current_mode() else {
                 continue;
             };
+            let is_primary = primary.as_deref() == Some(output.name().as_str());
             let scale = output.current_scale().fractional_scale();
             let (x, y) = self
                 .space
@@ -873,7 +917,7 @@ impl<BackendData: Backend + 'static> SeleneState<BackendData> {
                 })
                 .collect();
             text.push_str(&format!(
-                "{}|{}|{}|{}|{}|{}|{:.2}|{}\n",
+                "{}|{}|{}|{}|{}|{}|{:.2}|{}|{}\n",
                 output.name(),
                 mode.size.w,
                 mode.size.h,
@@ -881,7 +925,8 @@ impl<BackendData: Backend + 'static> SeleneState<BackendData> {
                 x,
                 y,
                 scale,
-                modes.join(",")
+                modes.join(","),
+                usize::from(is_primary)
             ));
         }
         let _ = std::fs::write(runtime.join("luna-monitors"), text);
@@ -1265,6 +1310,7 @@ impl<BackendData: Backend + 'static> Drop for SeleneState<BackendData> {
         if let Some(runtime) = marker_dir() {
             let _ = std::fs::remove_file(runtime.join("luna-wayland"));
             let _ = std::fs::remove_file(runtime.join("luna-outputs"));
+            let _ = std::fs::remove_file(runtime.join("luna-gamma"));
             #[cfg(feature = "xwayland")]
             let _ = std::fs::remove_file(runtime.join("luna-display"));
         }
@@ -1402,6 +1448,18 @@ pub trait Backend {
     /// sterowany uszkodzeniami trzeba o to poprosić — inaczej bezczynne
     /// wyjście nigdy nie przetworzy zadania.
     fn request_repaint(&mut self, _output: &Output) {}
+    /// Applies warm gamma correction (night light) 0–100 on every output.
+    /// Returns `true` when at least one output accepted the hardware LUT.
+    ///
+    /// Nakłada ciepłą korektę gamma na wszystkie wyjścia; `true`, gdy udało się
+    /// na przynajmniej jednym CRTC.
+    fn set_night_light(&mut self, _percent: u8) -> bool {
+        false
+    }
+    /// Whether any output exposes a hardware gamma LUT.
+    fn supports_night_light(&self) -> bool {
+        false
+    }
     /// Applies a new mode to `output` and returns the mode that was actually set.
     ///
     /// Only the DRM backend can change a physical mode; nested backends return

@@ -279,6 +279,17 @@ fn render(
         let is_selected = index == selected;
 
         if is_selected {
+            // Miękka poświata wokół zaznaczonego wiersza — ten sam znacznik
+            // co przy aktywnym oknie w panelu (czytelny przy Alt+Tab/Overview).
+            for step in 0..3 {
+                let grow = 5.0 - step as f64 * 1.5;
+                let alpha = 0.05 + step as f32 * 0.03;
+                scene.fill_rounded_rect(
+                    UiRect::from_xywh(lx - grow, ly - grow, rw + 2.0 * grow, rh + 2.0 * grow),
+                    13.0,
+                    theme.colors.accent.with_alpha(alpha),
+                );
+            }
             scene.fill_rounded_rect(UiRect::from_xywh(lx, ly, rw, rh), 10.0, theme.colors.accent);
         }
 
@@ -396,7 +407,13 @@ mod tests {
 /// Truncates `text` with an ellipsis so it fits in `max_w` logical pixels.
 ///
 /// Skraca `text` wielokropkiem, żeby zmieścił się w `max_w` pikselach logicznych.
-fn fit(renderer: &SoftwareRenderer, text: &str, max_w: f64, size: f64, weight: u16) -> String {
+pub(super) fn fit(
+    renderer: &SoftwareRenderer,
+    text: &str,
+    max_w: f64,
+    size: f64,
+    weight: u16,
+) -> String {
     if renderer.measure_text(text, size, weight).width <= max_w {
         return text.to_owned();
     }

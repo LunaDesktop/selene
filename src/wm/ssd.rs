@@ -357,7 +357,7 @@ fn render_header_image(
 }
 
 /// Motyw z krótkim cache — zmiana w Ustawieniach działa bez restartu sesji.
-fn current_theme() -> Theme {
+pub(crate) fn current_theme() -> Theme {
     static CACHE: OnceLock<Mutex<(Instant, Theme)>> = OnceLock::new();
     let system_dark = libluna_core::system_dark();
     let cache = CACHE.get_or_init(|| {

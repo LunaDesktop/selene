@@ -24,8 +24,8 @@ use smithay::{
         compositor::{self, with_states},
         seat::WaylandFocus,
         shell::xdg::{
-            Configure, PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler,
-            XdgShellState, XdgToplevelSurfaceData,
+            Configure, PopupSurface, PositionerState, ShellClient, ToplevelSurface,
+            XdgShellHandler, XdgShellState, XdgToplevelSurfaceData,
         },
     },
 };
@@ -51,6 +51,22 @@ use crate::{
 impl<BackendData: Backend> XdgShellHandler for SeleneState<BackendData> {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
         &mut self.xdg_shell_state
+    }
+
+    fn new_client(&mut self, client: ShellClient) {
+        self.register_unresponsive_client(&client);
+    }
+
+    fn client_pong(&mut self, client: ShellClient) {
+        self.on_unresponsive_pong(&client);
+    }
+
+    fn client_destroyed(&mut self, client: ShellClient) {
+        self.on_unresponsive_client_destroyed(&client);
+    }
+
+    fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        self.on_unresponsive_toplevel_destroyed(&surface);
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {

@@ -257,6 +257,12 @@ impl<BackendData: Backend> SeleneState<BackendData> {
     /// Otwiera przełącznik, zaznaczając najpierw następne (albo poprzednie)
     /// okno.
     fn open_overview(&mut self, backward: bool) {
+        // The unresponsive-app dialog is modal and owns the screen.
+        //
+        // Okno „aplikacja nie odpowiada” jest modalne i przejmuje ekran.
+        if self.unresponsive.dialog.is_some() {
+            return;
+        }
         // A short cooldown on opening makes the switcher predictable: after it
         // was closed (or triggered), the next open has to wait a moment.
         //
@@ -445,6 +451,9 @@ impl<BackendData: Backend> SeleneState<BackendData> {
     ///
     /// Rozpoczyna interaktywne zaznaczanie obszaru na aktywnym wyjściu.
     pub fn request_screenshot_region(&mut self) {
+        if self.unresponsive.dialog.is_some() {
+            return;
+        }
         let Some(output) = active_output(self) else {
             warn!("zrzut ekranu: brak aktywnego wyjścia");
             return;
@@ -714,6 +723,24 @@ impl<BackendData: Backend> SeleneState<BackendData> {
                         "keysym"
                     );
 
+                    // The "application is not responding" dialog is modal:
+                    // Escape = wait, Enter = force close, everything else is
+                    // swallowed so no key leaks into the frozen window.
+                    //
+                    // Okno „aplikacja nie odpowiada” jest modalne: Escape =
+                    // czekaj, Enter = wymuś zamknięcie, reszta jest połykana,
+                    // żeby żaden klawisz nie wyciekł do zawieszonego okna.
+                    if st.unresponsive.dialog.is_some() {
+                        if state == KeyState::Released {
+                            st.release_key_press(keycode);
+                        }
+                        suppressed_keys.push(keysym);
+                        if state == KeyState::Pressed {
+                            st.handle_unresponsive_key(keysym);
+                        }
+                        return FilterResult::Intercept(KeyAction::None);
+                    }
+
                     // While selecting a screenshot region the keyboard is
                     // swallowed: Escape cancels, everything else is ignored.
                     //
@@ -880,6 +907,19 @@ impl<BackendData: Backend> SeleneState<BackendData> {
         let serial = SCOUNTER.next_serial();
         let button = evt.button_code();
         let state = wl_pointer::ButtonState::from(evt.state());
+
+        // The modal "not responding" dialog owns the pointer: only its buttons
+        // react, and nothing reaches the frozen client underneath.
+        //
+        // Modalne okno „aplikacja nie odpowiada” przejmuje wskaźnik: reagują
+        // tylko jego przyciski, a nic nie trafia do zawieszonego klienta.
+        if self.unresponsive.dialog.is_some() {
+            if state == wl_pointer::ButtonState::Pressed && button == BTN_LEFT {
+                let location = self.pointer.current_location().to_i32_round();
+                self.handle_unresponsive_click(location);
+            }
+            return;
+        }
 
         // Region screenshot owns the pointer: left press starts the rectangle,
         // release captures it, any other button cancels. Nothing reaches clients.
@@ -1208,10 +1248,11 @@ impl<BackendData: Backend> SeleneState<BackendData> {
         true
     }
 
-    /// True when the pointer is over the shell launcher's input region.
+    /// True when the pointer is over the shell's input region (bar, launcher,
+    /// popup or their popups/menus).
     ///
-    /// Czy wskaźnik jest nad aktywnym obszarem launchera powłoki.
-    fn pointer_over_launcher(&self, location: Point<f64, Logical>) -> bool {
+    /// Czy wskaźnik jest nad aktywnym obszarem powłoki (pasek, launcher, popup).
+    fn pointer_over_shell(&self, location: Point<f64, Logical>) -> bool {
         let Some(output) = self.space.output_under(location).next().cloned() else {
             return false;
         };
@@ -1251,15 +1292,23 @@ impl<BackendData: Backend> SeleneState<BackendData> {
             return;
         }
 
-        // A press outside the open launcher dismisses it without stealing the
-        // click from the window underneath (the pointer region only covers the
-        // bar and the card).
+        // A press outside the shell's surface dismisses the open popup without
+        // stealing the click from the window underneath. This covers both the
+        // launcher (pointer region: bar + card) and panel popups (Quick Panel,
+        // Wi-Fi, calendar…), which may not cover the clicked area of the screen.
         //
-        // Klik poza otwartym launcherem zamyka go, nie zabierając kliknięcia
-        // oknu poniżej (obszar wskaźnika obejmuje tylko pasek i kartę).
-        if self.launcher_open && !self.pointer_over_launcher(location) {
+        // Klik poza powierzchnią powłoki zamyka otwarty popup, nie zabierając
+        // kliknięcia oknu poniżej. Obejmuje to launcher (pasek + karta) oraz
+        // popupy panelu (Quick Panel, Wi-Fi, kalendarz…), które mogą nie
+        // pokrywać klikniętego fragmentu ekranu.
+        let over_shell = self.pointer_over_shell(location);
+        if self.launcher_open && !over_shell {
             self.launcher_open = false;
+            self.panel_popup_open = false;
             self.shell_command("launcher-dismiss");
+        } else if self.panel_popup_open && !over_shell {
+            self.panel_popup_open = false;
+            self.shell_command("panel-dismiss");
         }
 
         let output = self.space.output_under(location).next().cloned();
@@ -1408,7 +1457,7 @@ impl<BackendData: Backend> SeleneState<BackendData> {
     }
 
     fn on_pointer_axis<B: InputBackend>(&mut self, evt: B::PointerAxisEvent) {
-        if self.overview.is_some() {
+        if self.overview.is_some() || self.unresponsive.dialog.is_some() {
             return;
         }
         let horizontal_amount = evt
@@ -1498,6 +1547,22 @@ impl<BackendData: Backend> SeleneState<BackendData> {
         let pos = evt.position_transformed(output_geo.size) + output_geo.loc.to_f64();
         let serial = SCOUNTER.next_serial();
 
+        if self.unresponsive.dialog.is_some() {
+            self.update_unresponsive_hover(pos);
+            let pointer = self.pointer.clone();
+            pointer.motion(
+                self,
+                None,
+                &MotionEvent {
+                    location: pos,
+                    serial,
+                    time: evt.time_msec(),
+                },
+            );
+            pointer.frame(self);
+            return;
+        }
+
         if self.region_select.is_some() {
             self.update_region_select(pos, serial, evt.time_msec());
             return;
@@ -1524,7 +1589,7 @@ impl<BackendData: Backend> SeleneState<BackendData> {
     }
 
     fn hover_focus(&mut self, location: Point<f64, Logical>, serial: Serial) {
-        if self.overview.is_some() {
+        if self.overview.is_some() || self.unresponsive.dialog.is_some() {
             return;
         }
         if self.pointer.is_grabbed() {
@@ -1693,7 +1758,10 @@ impl<BackendData: Backend> SeleneState<BackendData> {
     /// Odpala akcję rogu, jeśli kursor nadal stoi w tym rogu.
     fn fire_hot_corner(&mut self, corner: crate::wm::workspace::HotCorner) {
         self.corner_timer = None;
-        if self.overview.is_some() || self.corner_armed.is_some() {
+        if self.overview.is_some()
+            || self.corner_armed.is_some()
+            || self.unresponsive.dialog.is_some()
+        {
             return;
         }
         let Some(area) = self.output_bounding_box() else {
@@ -1832,6 +1900,23 @@ impl SeleneState<UdevData> {
     ) {
         let mut pointer_location = self.pointer.current_location();
         let serial = SCOUNTER.next_serial();
+
+        if self.unresponsive.dialog.is_some() {
+            let location = self.clamp_coords(pointer_location + evt.delta());
+            self.update_unresponsive_hover(location);
+            let pointer = self.pointer.clone();
+            pointer.motion(
+                self,
+                None,
+                &MotionEvent {
+                    location,
+                    serial,
+                    time: evt.time_msec(),
+                },
+            );
+            pointer.frame(self);
+            return;
+        }
 
         if self.region_select.is_some() {
             let location = self.clamp_coords(pointer_location + evt.delta());
@@ -1976,6 +2061,22 @@ impl SeleneState<UdevData> {
         let mut pointer_location = (evt.x_transformed(max_x), evt.y_transformed(max_y)).into();
         pointer_location = self.clamp_coords(pointer_location);
 
+        if self.unresponsive.dialog.is_some() {
+            self.update_unresponsive_hover(pointer_location);
+            let pointer = self.pointer.clone();
+            pointer.motion(
+                self,
+                None,
+                &MotionEvent {
+                    location: pointer_location,
+                    serial,
+                    time: evt.time_msec(),
+                },
+            );
+            pointer.frame(self);
+            return;
+        }
+
         if self.region_select.is_some() {
             self.update_region_select(pointer_location, serial, evt.time_msec());
             return;
@@ -2036,6 +2137,9 @@ impl SeleneState<UdevData> {
     }
 
     fn on_touch_down<B: InputBackend>(&mut self, evt: B::TouchDownEvent) {
+        if self.unresponsive.dialog.is_some() {
+            return;
+        }
         let Some(handle) = self.seat.get_touch() else {
             return;
         };
@@ -2058,6 +2162,9 @@ impl SeleneState<UdevData> {
     }
 
     fn on_touch_up<B: InputBackend>(&mut self, evt: B::TouchUpEvent) {
+        if self.unresponsive.dialog.is_some() {
+            return;
+        }
         let Some(handle) = self.seat.get_touch() else {
             return;
         };
@@ -2072,6 +2179,9 @@ impl SeleneState<UdevData> {
     }
 
     fn on_touch_motion<B: InputBackend>(&mut self, evt: B::TouchMotionEvent) {
+        if self.unresponsive.dialog.is_some() {
+            return;
+        }
         let Some(handle) = self.seat.get_touch() else {
             return;
         };
