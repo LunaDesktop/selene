@@ -89,34 +89,51 @@ impl<BackendData: Backend> ServerDndGrabHandler for SeleneState<BackendData> {
 }
 
 impl<BackendData: Backend> SelectionHandler for SeleneState<BackendData> {
-    type SelectionUserData = ();
+    type SelectionUserData = crate::clipboard::SelectionContent;
 
-    #[cfg(feature = "xwayland")]
     fn new_selection(
         &mut self,
         ty: smithay::wayland::selection::SelectionTarget,
         source: Option<smithay::wayland::selection::SelectionSource>,
         _seat: Seat<Self>,
     ) {
+        let mime_types = source.map(|source| source.mime_types());
+        #[cfg(feature = "xwayland")]
         if let Some(xwm) = self.xwm.as_mut() {
-            if let Err(err) = xwm.new_selection(ty, source.map(|source| source.mime_types())) {
+            if let Err(err) = xwm.new_selection(ty, mime_types.clone()) {
                 tracing::warn!(?err, ?ty, "nie można ustawić schowka X11 z Waylanda");
+            }
+        }
+        // Plain-text clipboard selections are cached in the compositor so they
+        // survive the source client exiting. Defer the read until Smithay has
+        // installed the new selection (it happens right after this callback).
+        if ty == smithay::wayland::selection::SelectionTarget::Clipboard {
+            match mime_types {
+                Some(mime_types) => self.clipboard_cache.queue_capture(mime_types),
+                None => self.clipboard_cache.invalidate(),
             }
         }
     }
 
-    #[cfg(feature = "xwayland")]
     fn send_selection(
         &mut self,
         ty: smithay::wayland::selection::SelectionTarget,
         mime_type: String,
         fd: OwnedFd,
         _seat: Seat<Self>,
-        _user_data: &(),
+        user_data: &Self::SelectionUserData,
     ) {
-        if let Some(xwm) = self.xwm.as_mut() {
-            if let Err(err) = xwm.send_selection(ty, mime_type, fd, self.handle.clone()) {
-                tracing::warn!(?err, "nie można przekazać schowka do X11");
+        match user_data {
+            crate::clipboard::SelectionContent::Text(text) => {
+                crate::clipboard::write_selection_fd(fd, text.as_bytes().to_vec());
+            }
+            #[cfg(feature = "xwayland")]
+            crate::clipboard::SelectionContent::X11 => {
+                if let Some(xwm) = self.xwm.as_mut() {
+                    if let Err(err) = xwm.send_selection(ty, mime_type, fd, self.handle.clone()) {
+                        tracing::warn!(?err, "nie można przekazać schowka do X11");
+                    }
+                }
             }
         }
     }

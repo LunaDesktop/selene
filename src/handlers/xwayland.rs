@@ -3,7 +3,7 @@
 //! Podłącza Xwayland do Selene: mapuje okna X11 do `Space`, obsługuje
 //! przenoszenie/rozmiar, maksymalizację, pełny ekran oraz schowek X11 ↔ Wayland.
 
-use std::{cell::RefCell, os::unix::io::OwnedFd};
+use std::{cell::RefCell, os::unix::io::OwnedFd, sync::Arc};
 
 use smithay::{
     desktop::{space::SpaceElement, Window},
@@ -584,6 +584,24 @@ impl<BackendData: Backend + 'static> XwmHandler for SeleneState<BackendData> {
         mime_type: String,
         fd: OwnedFd,
     ) {
+        // When the active selection is Selene's cached text, serve it directly.
+        let cached = match selection {
+            SelectionTarget::Clipboard => current_data_device_selection_userdata(&self.seat)
+                .and_then(|content| match &*content {
+                    crate::clipboard::SelectionContent::Text(text) => Some(Arc::clone(text)),
+                    crate::clipboard::SelectionContent::X11 => None,
+                }),
+            SelectionTarget::Primary => {
+                current_primary_selection_userdata(&self.seat).and_then(|content| match &*content {
+                    crate::clipboard::SelectionContent::Text(text) => Some(Arc::clone(text)),
+                    crate::clipboard::SelectionContent::X11 => None,
+                })
+            }
+        };
+        if let Some(text) = cached {
+            crate::clipboard::write_selection_fd(fd, text.as_bytes().to_vec());
+            return;
+        }
         match selection {
             SelectionTarget::Clipboard => {
                 if let Err(err) = request_data_device_client_selection(&self.seat, mime_type, fd) {
@@ -600,28 +618,37 @@ impl<BackendData: Backend + 'static> XwmHandler for SeleneState<BackendData> {
 
     fn new_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
         trace!(?selection, ?mime_types, "schowek z X11");
+        if selection == SelectionTarget::Clipboard {
+            // X11 selection replaced anything cached from a Wayland client.
+            self.clipboard_cache.invalidate();
+        }
         match selection {
-            SelectionTarget::Clipboard => {
-                set_data_device_selection(&self.display_handle, &self.seat, mime_types, ())
-            }
-            SelectionTarget::Primary => {
-                set_primary_selection(&self.display_handle, &self.seat, mime_types, ())
-            }
+            SelectionTarget::Clipboard => set_data_device_selection(
+                &self.display_handle,
+                &self.seat,
+                mime_types,
+                crate::clipboard::SelectionContent::X11,
+            ),
+            SelectionTarget::Primary => set_primary_selection(
+                &self.display_handle,
+                &self.seat,
+                mime_types,
+                crate::clipboard::SelectionContent::X11,
+            ),
         }
     }
 
     fn cleared_selection(&mut self, _xwm: XwmId, selection: SelectionTarget) {
+        // Only clear selections that actually came from X11 — cached text owned
+        // by the compositor must survive the original X11 owner going away.
+        if !crate::clipboard::selection_is_x11(self, selection) {
+            return;
+        }
         match selection {
             SelectionTarget::Clipboard => {
-                if current_data_device_selection_userdata(&self.seat).is_some() {
-                    clear_data_device_selection(&self.display_handle, &self.seat)
-                }
+                clear_data_device_selection(&self.display_handle, &self.seat)
             }
-            SelectionTarget::Primary => {
-                if current_primary_selection_userdata(&self.seat).is_some() {
-                    clear_primary_selection(&self.display_handle, &self.seat)
-                }
-            }
+            SelectionTarget::Primary => clear_primary_selection(&self.display_handle, &self.seat),
         }
     }
 

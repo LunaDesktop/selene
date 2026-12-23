@@ -378,6 +378,8 @@ pub struct SeleneState<BackendData: Backend + 'static> {
     pub output_manager_state: OutputManagerState,
     pub primary_selection_state: PrimarySelectionState,
     pub data_control_state: DataControlState,
+    /// Cached plain-text clipboard served by the compositor after the source exits.
+    pub clipboard_cache: crate::clipboard::ClipboardCache,
     pub seat_state: SeatState<SeleneState<BackendData>>,
     pub keyboard_shortcuts_inhibit_state: KeyboardShortcutsInhibitState,
     pub shm_state: ShmState,
@@ -604,6 +606,7 @@ impl<BackendData: Backend + 'static> SeleneState<BackendData> {
                 crate::trust::trusted_client(client, &filter_dh)
             })
         };
+        let clipboard_cache = crate::clipboard::ClipboardCache::new(&handle);
         let mut seat_state = SeatState::new();
         let shm_state = ShmState::new::<Self>(&dh, vec![]);
         let viewporter_state = ViewporterState::new::<Self>(&dh);
@@ -656,6 +659,7 @@ impl<BackendData: Backend + 'static> SeleneState<BackendData> {
             output_manager_state,
             primary_selection_state,
             data_control_state,
+            clipboard_cache,
             seat_state,
             keyboard_shortcuts_inhibit_state,
             shm_state,

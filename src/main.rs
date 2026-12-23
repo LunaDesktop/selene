@@ -12,6 +12,7 @@
 //! (Smithay, MIT) — szczegóły w `NOTICE`.
 
 mod backends;
+mod clipboard;
 mod control;
 mod cursor;
 mod drawing;
