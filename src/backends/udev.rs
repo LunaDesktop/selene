@@ -28,8 +28,6 @@ use crate::{
     ui,
     wm::{WindowElement, WindowId, WindowRenderElement},
 };
-#[cfg(feature = "renderer_sync")]
-use smithay::backend::drm::compositor::PrimaryPlaneElement;
 #[cfg(feature = "egl")]
 use smithay::backend::renderer::ImportEgl;
 #[cfg(feature = "debug")]
@@ -43,7 +41,7 @@ use smithay::{
             Fourcc, Modifier,
         },
         drm::{
-            compositor::FrameFlags,
+            compositor::{FrameFlags, PrimaryPlaneElement},
             exporter::gbm::GbmFramebufferExporter,
             output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements},
             CreateDrmNodeError, DrmAccessError, DrmDevice, DrmDeviceFd, DrmError, DrmEvent,
@@ -941,8 +939,13 @@ impl SeleneState<UdevData> {
             let egl_device =
                 EGLDevice::device_for_display(&display).map_err(DeviceAddError::AddNode)?;
 
+            // GPU programowy (llvmpipe / EGL_MESA_device_software): VM bez
+            // akceleracji 3D (QEMU std/virtio bez virgl, VirtualBox bez 3D)
+            // albo karta bez sterownika 3D. Wcześniej taki device był
+            // odrzucany (NoRenderNode), Selene panikował i sesja Luna nie
+            // wstawała wcale. Dopuszczamy renderowanie na CPU.
             if egl_device.is_software() {
-                return Err(DeviceAddError::NoRenderNode);
+                warn!("EGL device is software (llvmpipe) - renderuje na CPU");
             }
 
             let render_node = egl_device
@@ -2085,9 +2088,19 @@ fn render_surface<'a>(
         .drm_output
         .render_frame(renderer, &elements, clear_color, frame_mode)
         .map(|render_frame_result| {
-            #[cfg(feature = "renderer_sync")]
-            if let PrimaryPlaneElement::Swapchain(element) = render_frame_result.primary_element {
-                element.sync.wait();
+            // KMS bez syncobj (QXL/bochs w VM bez akceleracji 3D) nie
+            // zagwarantuje, ze page-flip poczeka na koniec renderowania:
+            // llvmpipe po glFlush rysuje jeszcze asynchronicznie, wiec flip
+            // skanuje czesciowo narysowany bufor (mruganie / czarne pasy).
+            // needs_sync() mowi, kiedy trzeba poczekac na fence EGL przed
+            // queue_frame. Na GPU z syncobj (NVIDIA/AMD/Intel) fence jedzie
+            // do KMS i czekanie nie jest potrzebne.
+            if render_frame_result.needs_sync() {
+                if let PrimaryPlaneElement::Swapchain(element) = &render_frame_result.primary_element {
+                    if element.sync.wait().is_err() {
+                        warn!("przerwano czekanie na fence klatki - pomijam");
+                    }
+                }
             }
             (!render_frame_result.is_empty, render_frame_result.states)
         })

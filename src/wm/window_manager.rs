@@ -368,6 +368,21 @@ pub fn active_output<B: Backend + 'static>(state: &SeleneState<B>) -> Option<Out
     state.primary_output()
 }
 
+/// Clamps a client-reported size to the usable work area.
+///
+/// Returns `(fitted, needs_resize)`. The size is only ever reduced: a window
+/// that already fits keeps its own dimensions.
+///
+/// Przycina rozmiar zgłoszony przez klienta do strefy roboczej. Zwraca
+/// `(przycięty, czy_trzeba_zmniejszyć)`; nigdy nie powiększa okna.
+fn fit_size_to_area(
+    size: Size<i32, Logical>,
+    area: Rectangle<i32, Logical>,
+) -> (Size<i32, Logical>, bool) {
+    let fitted = Size::from((size.w.min(area.size.w), size.h.min(area.size.h)));
+    (fitted, fitted != size)
+}
+
 /// Centres `size` in `work_area`, adding a cascade offset.
 ///
 /// The cascade is shifted back when it would push the window past the right or
@@ -517,13 +532,25 @@ pub fn settle_initial_placement<B: Backend + 'static>(
         return;
     };
 
-    // The size that matters for centring is capped to the work area; the
-    // client keeps its own size (it only receives `bounds` as a hint).
+    // The size that matters for centring is capped to the work area; a client
+    // that ignored `xdg_toplevel.bounds` (e.g. a toolkit without support) still
+    // gets an explicit configure with the clamped size here, so nothing is
+    // created larger than a 1024×768 work area.
     //
-    // Do centrowania przycinamy rozmiar do strefy roboczej; klient zachowuje
-    // swój rozmiar (dostaje tylko `bounds` jako wskazówkę).
-    let size = Size::from((size.w.min(work_area.size.w), size.h.min(work_area.size.h)));
-    let location = centered_location(work_area, size, cascade_offset(state, Some(id)));
+    // Do centrowania przycinamy rozmiar do strefy roboczej; klient, który
+    // zignorował `xdg_toplevel.bounds`, dostaje tutaj jawny configure z
+    // przyciętym rozmiarem — nic nie powstaje większe niż strefa 1024×768.
+    let (clamped, needs_resize) = fit_size_to_area(size, work_area);
+    if needs_resize {
+        if let Some(toplevel) = window.0.toplevel() {
+            toplevel.with_pending_state(|pending| {
+                pending.bounds = Some(work_area.size);
+                pending.size = Some(clamped);
+            });
+            toplevel.send_pending_configure();
+        }
+    }
+    let location = centered_location(work_area, clamped, cascade_offset(state, Some(id)));
     state.space.map_element(window, location, false);
 }
 
@@ -1376,6 +1403,16 @@ pub fn refit_output<B: Backend + 'static>(state: &mut SeleneState<B>, output: &O
         .cloned()
         .collect::<Vec<_>>();
     for window in floating {
+        if let Some(toplevel) = window.0.toplevel() {
+            let (clamped, needs_resize) = fit_size_to_area(window.geometry().size, area);
+            toplevel.with_pending_state(|pending| {
+                pending.bounds = Some(area.size);
+                if needs_resize {
+                    pending.size = Some(clamped);
+                }
+            });
+            toplevel.send_pending_configure();
+        }
         clamp_window_to_work_area(state, &window);
     }
 }
@@ -1425,7 +1462,7 @@ pub fn window_info<B: Backend + 'static>(
 #[cfg(test)]
 mod tests {
     use super::{
-        centered_location, clamp_location_to_areas, floating_restore_location,
+        centered_location, clamp_location_to_areas, fit_size_to_area, floating_restore_location,
         floating_restore_size, SnapZone,
     };
     use smithay::utils::{Logical, Point, Rectangle, Size};
@@ -1451,6 +1488,23 @@ mod tests {
         let location = centered_location(work, Size::from((1200, 900)), 0);
         assert_eq!(location, Point::from((360, 110)));
         assert!(location.y + 900 <= work.loc.y + work.size.h);
+    }
+
+    #[test]
+    fn oversized_window_is_fitted_to_a_small_work_area() {
+        // 1024×768 with a 40 px panel: a 1200×820 client must be clamped so it
+        // fits instead of hanging off the screen.
+        let work = area(0, 40, 1024, 728);
+        let (fitted, resized) = fit_size_to_area(Size::from((1200, 820)), work);
+        assert!(resized);
+        assert_eq!(fitted, Size::from((1024, 728)));
+        let (same, untouched) = fit_size_to_area(Size::from((800, 600)), work);
+        assert!(!untouched);
+        assert_eq!(same, Size::from((800, 600)));
+        let location = centered_location(work, fitted, 0);
+        assert_eq!(location, Point::from((0, 40)));
+        assert!(location.x + fitted.w <= work.loc.x + work.size.w);
+        assert!(location.y + fitted.h <= work.loc.y + work.size.h);
     }
 
     #[test]
