@@ -37,7 +37,11 @@ use smithay::{
     utils::{Physical, Rectangle, Size},
 };
 
-use crate::{render::OutputRenderElements, screenshot::capture_rgba_into, wm::WindowRenderElement};
+use crate::{
+    render::OutputRenderElements,
+    screenshot::capture_rgba_into,
+    wm::{rounded::AsGlesRenderer, WindowRenderElement},
+};
 
 /// Default cap on how many frames per second we capture.
 ///
@@ -463,7 +467,7 @@ impl Recorder {
         clear_color: Color32F,
         flip_readback: bool,
     ) where
-        R: Renderer + ImportAll + ImportMem + ExportMem + Offscreen<GlesTexture>,
+        R: Renderer + ImportAll + ImportMem + ExportMem + Offscreen<GlesTexture> + AsGlesRenderer,
         R::TextureId: Clone + Send + 'static,
     {
         if !self.due() {

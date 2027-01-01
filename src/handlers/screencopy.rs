@@ -38,7 +38,7 @@ use crate::{
     render::OutputRenderElements,
     screenshot::CapturedFrame,
     state::{Backend, SeleneState},
-    wm::WindowRenderElement,
+    wm::{rounded::AsGlesRenderer, WindowRenderElement},
 };
 
 /// Per-`wl_output` resources and the queue of frames waiting for a render pass.
@@ -135,7 +135,7 @@ impl ScreencopyJob {
         clear_color: Color32F,
         flip_readback: bool,
     ) where
-        R: Renderer + ImportAll + ImportMem + ExportMem + Offscreen<GlesTexture>,
+        R: Renderer + ImportAll + ImportMem + ExportMem + Offscreen<GlesTexture> + AsGlesRenderer,
         R::TextureId: Clone + Send + 'static,
     {
         match crate::screenshot::capture_rgba(

@@ -35,7 +35,7 @@ use smithay::{
 
 use crate::{
     render::{CustomRenderElements, OutputRenderElements},
-    wm::{WindowElement, WindowRenderElement},
+    wm::{rounded::AsGlesRenderer, WindowElement, WindowRenderElement},
 };
 
 /// Largest window-preview thumbnail sent to the shell (physical pixels).
@@ -114,7 +114,7 @@ pub fn capture<R>(
     crop: Option<Rectangle<i32, Physical>>,
 ) -> Result<(), String>
 where
-    R: Renderer + ImportAll + ImportMem + ExportMem + Offscreen<GlesTexture>,
+    R: Renderer + ImportAll + ImportMem + ExportMem + Offscreen<GlesTexture> + AsGlesRenderer,
     R::TextureId: Clone + Send + 'static,
 {
     render_to_file(
@@ -158,7 +158,7 @@ pub fn capture_window<R>(
     flip_readback: bool,
 ) -> Result<(), String>
 where
-    R: Renderer + ImportAll + ImportMem + ExportMem + Offscreen<GlesTexture>,
+    R: Renderer + ImportAll + ImportMem + ExportMem + Offscreen<GlesTexture> + AsGlesRenderer,
     R::TextureId: Clone + Send + 'static,
 {
     let scale = output.current_scale().fractional_scale();
@@ -223,7 +223,7 @@ pub fn capture_rgba<R>(
     crop: Option<Rectangle<i32, Physical>>,
 ) -> Result<CapturedFrame, String>
 where
-    R: Renderer + ImportAll + ImportMem + ExportMem + Offscreen<GlesTexture>,
+    R: Renderer + ImportAll + ImportMem + ExportMem + Offscreen<GlesTexture> + AsGlesRenderer,
     R::TextureId: Clone + Send + 'static,
 {
     let mode = output
@@ -259,7 +259,7 @@ pub fn capture_rgba_into<R>(
     crop: Option<Rectangle<i32, Physical>>,
 ) -> Result<CapturedFrame, String>
 where
-    R: Renderer + ImportAll + ImportMem + ExportMem + Offscreen<GlesTexture>,
+    R: Renderer + ImportAll + ImportMem + ExportMem + Offscreen<GlesTexture> + AsGlesRenderer,
     R::TextureId: Clone + Send + 'static,
 {
     let mode = output
@@ -349,7 +349,7 @@ fn render_to_file<R>(
     overwrite: bool,
 ) -> Result<(), String>
 where
-    R: Renderer + ImportAll + ImportMem + ExportMem + Offscreen<GlesTexture>,
+    R: Renderer + ImportAll + ImportMem + ExportMem + Offscreen<GlesTexture> + AsGlesRenderer,
     R::TextureId: Clone + Send + 'static,
 {
     let frame = capture_rgba(renderer, output, elements, clear_color, flip_readback, crop)?;

@@ -26,7 +26,7 @@ use crate::{
         SeleneState,
     },
     ui,
-    wm::{WindowElement, WindowId, WindowRenderElement},
+    wm::{FullscreenSurface, WindowElement, WindowId, WindowRenderElement},
 };
 #[cfg(feature = "egl")]
 use smithay::backend::renderer::ImportEgl;
@@ -45,7 +45,7 @@ use smithay::{
             exporter::gbm::GbmFramebufferExporter,
             output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements},
             CreateDrmNodeError, DrmAccessError, DrmDevice, DrmDeviceFd, DrmError, DrmEvent,
-            DrmEventMetadata, DrmEventTime, DrmNode, DrmSurface, NodeType,
+            DrmEventMetadata, DrmEventTime, DrmNode, DrmSurface, NodeType, VrrSupport,
         },
         egl::{self, context::ContextPriority, EGLDevice, EGLDisplay},
         input::InputEvent,
@@ -146,7 +146,7 @@ pub struct UdevData {
     ///
     /// Cursor buffer cache: `(image, integer scale, buffer)`. The theme may reuse
     /// one bitmap for several requested sizes, so the scale must be part of the key.
-    pointer_images: Vec<(xcursor::parser::Image, i32, MemoryRenderBuffer)>,
+    pointer_images: Vec<(usize, i32, MemoryRenderBuffer)>,
     pointer_element: PointerElement,
     #[cfg(feature = "debug")]
     fps_texture: Option<MultiTexture>,
@@ -221,6 +221,7 @@ impl Backend for UdevData {
             if let Some(gpu) = self.backends.get_mut(&id.device_id) {
                 if let Some(surface) = gpu.surfaces.get_mut(&id.crtc) {
                     surface.drm_output.reset_buffers();
+                    surface.frame_pending = false;
                 }
             }
         }
@@ -236,6 +237,30 @@ impl Backend for UdevData {
         let Some(id) = output.user_data().get::<UdevOutputId>().copied() else {
             return;
         };
+        if let Some(surface) = self
+            .backends
+            .get_mut(&id.device_id)
+            .and_then(|gpu| gpu.surfaces.get_mut(&id.crtc))
+        {
+            // Page-flip jest już w locie: nie uruchamiamy kolejnego `render_frame`
+            // na GPU (które i tak zostałoby odrzucone z `AlreadySwapped`).
+            // Zapamiętujemy żądanie — po VBlanku `frame_finish` od razu odświeży.
+            if surface.frame_pending {
+                surface.repaint_requested_while_pending = true;
+                return;
+            }
+            // Przy VRR (Adaptive Sync) klatka gry powinna lecieć na ekran bez
+            // czekania na timer z poprzedniego VBlanku.
+            if surface.vrr_enabled {
+                if let Some(token) = surface.repaint_timer.take() {
+                    self.handle.remove(token);
+                }
+            } else if surface.repaint_timer.is_some() {
+                // Stałe odświeżanie: timer z `frame_finish` już czeka tuż przed
+                // następnym VBlankiem – pozwól mu zebrać najświeższy bufor klienta.
+                return;
+            }
+        }
         if !self.pending_repaints.insert(id) || self.repaint_scheduled {
             return;
         }
@@ -464,6 +489,13 @@ pub fn run_udev(config: SeleneConfig) -> Result<(), Box<dyn std::error::Error>> 
 
                 for backend in data.backend_data.backends.values_mut() {
                     backend.drm_output_manager.pause();
+                    for surface in backend.surfaces.values_mut() {
+                        surface.frame_pending = false;
+                        surface.repaint_requested_while_pending = false;
+                        if let Some(token) = surface.repaint_timer.take() {
+                            data.handle.remove(token);
+                        }
+                    }
                     backend.active_leases.clear();
                     if let Some(lease_global) = backend.leasing_global.as_mut() {
                         lease_global.suspend();
@@ -492,6 +524,13 @@ pub fn run_udev(config: SeleneConfig) -> Result<(), Box<dyn std::error::Error>> 
                         .drm_output_manager
                         .activate(false)
                         .expect("failed to activate drm backend");
+                    for surface in backend.surfaces.values_mut() {
+                        surface.frame_pending = false;
+                        surface.repaint_requested_while_pending = false;
+                        if let Some(token) = surface.repaint_timer.take() {
+                            data.handle.remove(token);
+                        }
+                    }
                     if let Some(lease_global) = backend.leasing_global.as_mut() {
                         lease_global.resume::<SeleneState<UdevData>>();
                     }
@@ -674,12 +713,15 @@ pub fn run_udev(config: SeleneConfig) -> Result<(), Box<dyn std::error::Error>> 
      */
 
     while state.running.load(Ordering::SeqCst) {
-        let result = event_loop.dispatch(Some(Duration::from_millis(16)), &mut state);
+        // Wszystkie źródła (Wayland, libinput, udev, DRM, timery, IPC, XWayland)
+        // są w `calloop`, więc w bezruchu kompozytor śpi bez wybudzeń co 16 ms.
+        let result = event_loop.dispatch(None, &mut state);
         if result.is_err() {
             state.running.store(false, Ordering::SeqCst);
         } else {
             state.space.refresh();
             state.foreign_toplevel.cleanup(&state.space);
+            state.sync_global_menu();
             state.popups.cleanup();
             if let Err(err) = display_handle.flush_clients() {
                 warn!(?err, "nie można opróżnić buforów klientów");
@@ -784,6 +826,9 @@ struct SurfaceData {
         DrmDeviceFd,
     >,
     disable_direct_scanout: bool,
+    disable_hw_cursor: bool,
+    vrr_support: VrrSupport,
+    vrr_enabled: bool,
     /// Tryby zgłoszone przez złącze (pełne dane DRM do `use_mode`).
     modes: Vec<DrmMode>,
     #[cfg(feature = "debug")]
@@ -793,6 +838,13 @@ struct SurfaceData {
     dmabuf_feedback: Option<SurfaceDmabufFeedback>,
     last_presentation_time: Option<Time<Monotonic>>,
     vblank_throttle_timer: Option<RegistrationToken>,
+    /// Czy page-flip DRM jest aktualnie w toku (czeka na VBlank).
+    /// Zapobiega marnowaniu przebiegów GPU kończących się `AlreadySwapped`.
+    frame_pending: bool,
+    /// Czy klient wysłał nowy commit w trakcie trwającego page-flipu.
+    repaint_requested_while_pending: bool,
+    /// Aktywny timer kolejnego przerysowania (anulowany natychmiast w VRR).
+    repaint_timer: Option<RegistrationToken>,
 }
 
 impl Drop for SurfaceData {
@@ -1274,18 +1326,30 @@ impl SeleneState<UdevData> {
             };
 
             let disable_direct_scanout = std::env::var("SELENE_DISABLE_DIRECT_SCANOUT").is_ok();
+            let disable_hw_cursor = std::env::var("SELENE_DISABLE_HW_CURSOR")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"));
 
-            let dmabuf_feedback = drm_output.with_compositor(|compositor| {
+            let (dmabuf_feedback, vrr_support) = drm_output.with_compositor(|compositor| {
                 compositor.set_debug_flags(self.backend_data.debug_flags);
 
-                get_surface_dmabuf_feedback(
+                let vrr = compositor
+                    .vrr_supported(connector.handle())
+                    .unwrap_or(VrrSupport::NotSupported);
+
+                let feedback = get_surface_dmabuf_feedback(
                     self.backend_data.primary_gpu,
                     device.render_node,
                     node,
                     &mut self.backend_data.gpus,
                     compositor.surface(),
-                )
+                );
+                (feedback, vrr)
             });
+
+            if !matches!(vrr_support, VrrSupport::NotSupported) {
+                info!(output = %output.name(), ?vrr_support, "VRR (Adaptive Sync) dostępny");
+            }
 
             let surface = SurfaceData {
                 dh: self.display_handle.clone(),
@@ -1294,6 +1358,9 @@ impl SeleneState<UdevData> {
                 global: Some(global),
                 drm_output,
                 disable_direct_scanout,
+                disable_hw_cursor,
+                vrr_support,
+                vrr_enabled: false,
                 modes: connector.modes().to_vec(),
                 #[cfg(feature = "debug")]
                 fps: fps_ticker::Fps::default(),
@@ -1302,6 +1369,9 @@ impl SeleneState<UdevData> {
                 dmabuf_feedback,
                 last_presentation_time: None,
                 vblank_throttle_timer: None,
+                frame_pending: false,
+                repaint_requested_while_pending: false,
+                repaint_timer: None,
             };
 
             device.surfaces.insert(crtc, surface);
@@ -1320,6 +1390,61 @@ impl SeleneState<UdevData> {
         //
         // Nowe wyjście jest już w `Space`; odświeżamy migawkę dla Ustawień.
         self.write_session_markers();
+    }
+
+    /// Przywraca pozycje wszystkich podłączonych wyjść po powrocie monitora.
+    ///
+    /// `connector_disconnected` woła `compact_outputs`, które przenosi ocalałe
+    /// wyjścia do `(0,0)`. Po ponownym podłączeniu monitora trzeba przywrócić
+    /// cały zapisany układ (a nie tylko nowe wyjście), żeby ekrany znów były
+    /// obok siebie, a nie w tym samym miejscu (kopiowanie).
+    ///
+    /// Restores every current output's saved position after a monitor returns.
+    /// Restoring only the new output left the surviving one at `(0,0)` from
+    /// `compact_outputs`, so both outputs overlapped (mirrored) until relogin.
+    fn restore_output_layout(&mut self) {
+        let outputs: Vec<_> = self.space.outputs().cloned().collect();
+        if outputs.is_empty() {
+            return;
+        }
+        let sizes: Vec<(String, (i32, i32))> = outputs
+            .iter()
+            .map(|output| {
+                let size = self
+                    .space
+                    .output_geometry(output)
+                    .map(|geometry| (geometry.size.w, geometry.size.h))
+                    .unwrap_or((0, 0));
+                (output.name().to_owned(), size)
+            })
+            .collect();
+        let settings = libluna_core::display::DisplaySettings::load();
+        let mut saved = HashMap::new();
+        for (name, preference) in settings.outputs() {
+            if let Some(position) = preference.position {
+                saved.insert(name.to_owned(), position);
+            }
+        }
+        let remembered: HashMap<String, (i32, i32)> = self
+            .output_positions
+            .iter()
+            .map(|(name, point)| (name.clone(), (point.x, point.y)))
+            .collect();
+        let positions = restored_output_positions(&sizes, &saved, &remembered);
+        for (output, (x, y)) in outputs.iter().zip(positions) {
+            let desired = Point::from((x, y));
+            if self
+                .space
+                .output_geometry(output)
+                .map(|geometry| geometry.loc)
+                != Some(desired)
+            {
+                self.space.map_output(output, desired);
+            }
+        }
+        self.space.refresh();
+        crate::wm::fixup_positions(self);
+        self.write_monitors_snapshot();
     }
 
     fn connector_disconnected(
@@ -1434,6 +1559,7 @@ impl SeleneState<UdevData> {
             }
         };
 
+        let mut connected = false;
         for event in scan_result {
             match event {
                 DrmScanEvent::Connected {
@@ -1441,6 +1567,7 @@ impl SeleneState<UdevData> {
                     crtc: Some(crtc),
                 } => {
                     self.connector_connected(node, connector, crtc);
+                    connected = true;
                 }
                 DrmScanEvent::Disconnected {
                     connector,
@@ -1453,7 +1580,14 @@ impl SeleneState<UdevData> {
         }
 
         // Keep the saved layout (positions from Settings) and fix window coordinates.
-        crate::wm::fixup_positions(self);
+        // Po powrocie monitora przywracamy układ WSZYSTKICH wyjść — inaczej ten,
+        // który przetrwał odłączenie, zostałby spakowany w (0,0) przez
+        // `compact_outputs` i ekrany zaczęłyby się nakładać (kopiowanie).
+        if connected {
+            self.restore_output_layout();
+        } else {
+            crate::wm::fixup_positions(self);
+        }
         self.write_session_markers();
     }
 
@@ -1570,34 +1704,39 @@ impl SeleneState<UdevData> {
                 frame_duration.saturating_sub(Time::elapsed(&last_presentation_time, clock))
             });
 
-        if let Some(vblank_remaining_time) = vblank_remaining_time {
-            if vblank_remaining_time > frame_duration / 2 {
-                static WARN_ONCE: Once = Once::new();
-                WARN_ONCE.call_once(|| {
-                    warn!("display running faster than expected, throttling vblanks and disabling HwClock")
-                });
-                let throttled_time = tp
-                    .map(|tp| tp.saturating_add(vblank_remaining_time))
-                    .unwrap_or(Duration::ZERO);
-                let throttled_metadata = DrmEventMetadata {
-                    sequence: seq,
-                    time: DrmEventTime::Monotonic(throttled_time),
-                };
-                let timer_token = self
-                    .handle
-                    .insert_source(
-                        Timer::from_duration(vblank_remaining_time),
-                        move |_, _, data| {
-                            data.frame_finish(dev_id, crtc, &mut Some(throttled_metadata));
-                            TimeoutAction::Drop
-                        },
-                    )
-                    .expect("failed to register vblank throttle timer");
-                surface.vblank_throttle_timer = Some(timer_token);
-                return;
+        if !surface.vrr_enabled {
+            if let Some(vblank_remaining_time) = vblank_remaining_time {
+                if vblank_remaining_time > frame_duration / 2 {
+                    static WARN_ONCE: Once = Once::new();
+                    WARN_ONCE.call_once(|| {
+                        warn!("display running faster than expected, throttling vblanks and disabling HwClock")
+                    });
+                    let throttled_time = tp
+                        .map(|tp| tp.saturating_add(vblank_remaining_time))
+                        .unwrap_or(Duration::ZERO);
+                    let throttled_metadata = DrmEventMetadata {
+                        sequence: seq,
+                        time: DrmEventTime::Monotonic(throttled_time),
+                    };
+                    let timer_token = self
+                        .handle
+                        .insert_source(
+                            Timer::from_duration(vblank_remaining_time),
+                            move |_, _, data| {
+                                data.frame_finish(dev_id, crtc, &mut Some(throttled_metadata));
+                                TimeoutAction::Drop
+                            },
+                        )
+                        .expect("failed to register vblank throttle timer");
+                    surface.vblank_throttle_timer = Some(timer_token);
+                    return;
+                }
             }
         }
         surface.last_presentation_time = Some(clock);
+        surface.frame_pending = false;
+        let had_pending_repaint = std::mem::take(&mut surface.repaint_requested_while_pending);
+        let vrr_enabled = surface.vrr_enabled;
 
         let submit_result = surface
             .drm_output
@@ -1638,56 +1777,50 @@ impl SeleneState<UdevData> {
             }
         };
 
+        if let Some(old_timer) = surface.repaint_timer.take() {
+            self.handle.remove(old_timer);
+        }
+
         if schedule_render {
             let next_frame_target = clock + frame_duration;
 
-            // What are we trying to solve by introducing a delay here:
-            //
-            // Basically it is all about latency of client provided buffers.
-            // A client driven by frame callbacks will wait for a frame callback
-            // to repaint and submit a new buffer. As we send frame callbacks
-            // as part of the repaint in the compositor the latency would always
-            // be approx. 2 frames. By introducing a delay before we repaint in
-            // the compositor we can reduce the latency to approx. 1 frame + the
-            // remaining duration from the repaint to the next VBlank.
-            //
-            // With the delay it is also possible to further reduce latency if
-            // the client is driven by presentation feedback. As the presentation
-            // feedback is directly sent after a VBlank the client can submit a
-            // new buffer during the repaint delay that can hit the very next
-            // VBlank, thus reducing the potential latency to below one frame.
-            //
-            // Choosing a good delay is a topic on its own so we just implement
-            // a simple strategy here. We just split the duration between two
-            // VBlanks into two steps, one for the client repaint and one for the
-            // compositor repaint. Theoretically the repaint in the compositor should
-            // be faster so we give the client a bit more time to repaint. On a typical
-            // modern system the repaint in the compositor should not take more than 2ms
-            // so this should be safe for refresh rates up to at least 120 Hz. For 120 Hz
-            // this results in approx. 3.33ms time for repainting in the compositor.
-            // A too big delay could result in missing the next VBlank in the compositor.
-            //
-            // A more complete solution could work on a sliding window analyzing past repaints
-            // and do some prediction for the next repaint.
-            let repaint_delay = Duration::from_secs_f64(frame_duration.as_secs_f64() * 0.6f64);
-
-            // Never use an immediate timer here. A render node can differ from
-            // the scan-out node even on a single physical GPU; treating that as
-            // a reason to repaint immediately creates an unbounded render loop.
-            // The repaint delay keeps the compositor paced below the next vblank.
-            trace!(
-                "scheduling repaint timer with delay {:?} on {:?}",
-                repaint_delay,
-                crtc
-            );
-            let timer = Timer::from_duration(repaint_delay);
-
-            self.handle
-                .insert_source(timer, move |_, _, data| {
-                    data.render(dev_id, Some(crtc), next_frame_target);
-                    TimeoutAction::Drop
-                })
-                .expect("failed to schedule frame timer");
+            if vrr_enabled {
+                // W trybie VRR (Adaptive Sync / FreeSync / G-Sync) monitor odświeża
+                // się na żądanie po flipie – nie wolno dokładać sztucznego opóźnienia
+                // 0.6 * frame_duration. Jeśli gra już wysłała kolejną klatkę w locie,
+                // renderujemy ją natychmiast; w przeciwnym razie czekamy na jej commit.
+                if had_pending_repaint {
+                    self.handle.insert_idle(move |data| {
+                        data.render(dev_id, Some(crtc), data.clock.now());
+                    });
+                }
+            } else {
+                // Stałe odświeżanie: opóźnienie po VBlanku zmniejsza input lag
+                // klientów sterowanych frame-callbackiem z ~2 klatek do ~1 klatki.
+                let repaint_delay = Duration::from_secs_f64(frame_duration.as_secs_f64() * 0.6f64);
+                trace!(
+                    "scheduling repaint timer with delay {:?} on {:?}",
+                    repaint_delay,
+                    crtc
+                );
+                let timer = Timer::from_duration(repaint_delay);
+                let token = self
+                    .handle
+                    .insert_source(timer, move |_, _, data| {
+                        if let Some(s) = data
+                            .backend_data
+                            .backends
+                            .get_mut(&dev_id)
+                            .and_then(|b| b.surfaces.get_mut(&crtc))
+                        {
+                            s.repaint_timer = None;
+                        }
+                        data.render(dev_id, Some(crtc), next_frame_target);
+                        TimeoutAction::Drop
+                    })
+                    .expect("failed to schedule frame timer");
+                surface.repaint_timer = Some(token);
+            }
         }
     }
 
@@ -1755,6 +1888,16 @@ impl SeleneState<UdevData> {
             return;
         };
 
+        // Jeśli page-flip DRM nadal czeka na VBlank, nie marnujemy przebiegu GPU
+        // na kompozycję klatki, która i tak wyleciałaby na `AlreadySwapped`.
+        if surface.frame_pending {
+            surface.repaint_requested_while_pending = true;
+            return;
+        }
+        if let Some(token) = surface.repaint_timer.take() {
+            self.handle.remove(token);
+        }
+
         let start = Instant::now();
 
         // Kursor ładujemy w skali całkowitej (ceil), a `MemoryRenderBuffer`
@@ -1764,11 +1907,13 @@ impl SeleneState<UdevData> {
         // Load the cursor at the integer (ceil) scale and tag the buffer with it:
         // at 125% a 2× source is downsampled to 1.25× instead of upscaling 1×.
         let cursor_scale = output.current_scale().integer_scale().max(1);
-        self.backend_data.pointer_image.refresh();
-        let frame = self
+        if self.backend_data.pointer_image.refresh() {
+            self.backend_data.pointer_images.clear();
+        }
+        let (frame_idx, frame) = self
             .backend_data
             .pointer_image
-            .get_image(cursor_scale as u32, self.clock.now().into());
+            .get_image_ref(cursor_scale as u32, self.clock.now().into());
 
         let primary_gpu = self.backend_data.primary_gpu;
         let render_node = surface.render_node.unwrap_or(primary_gpu);
@@ -1785,8 +1930,8 @@ impl SeleneState<UdevData> {
         let pointer_images = &mut self.backend_data.pointer_images;
         let pointer_image = pointer_images
             .iter()
-            .find_map(|(image, scale, texture)| {
-                if image == &frame && *scale == cursor_scale {
+            .find_map(|(idx, scale, texture)| {
+                if *idx == frame_idx && *scale == cursor_scale {
                     Some(texture.clone())
                 } else {
                     None
@@ -1801,7 +1946,7 @@ impl SeleneState<UdevData> {
                     Transform::Normal,
                     None,
                 );
-                pointer_images.push((frame, cursor_scale, buffer.clone()));
+                pointer_images.push((frame_idx, cursor_scale, buffer.clone()));
                 buffer
             });
 
@@ -1835,6 +1980,25 @@ impl SeleneState<UdevData> {
             .position(|job| job.output == output.name())
             .map(|index| self.screencopy.jobs.remove(index));
 
+        let now_instant = Instant::now();
+        let output_width_px = output.current_mode().map(|m| m.size.w).unwrap_or(1920);
+        let workspace_slide_px = if let Some(tr) = self.workspace_transition {
+            let offset = tr.offset_px(now_instant, output_width_px);
+            if tr.is_finished(now_instant) {
+                self.workspace_transition = None;
+            }
+            offset
+        } else {
+            0
+        };
+        crate::wm::workspace::prune_closing_windows(&mut self.closing_windows, now_instant);
+        let animations_active = self.workspace_transition.is_some()
+            || !self.closing_windows.is_empty()
+            || self
+                .space
+                .elements()
+                .any(|window| window.is_open_animating(now_instant));
+
         let result = render_surface(
             surface,
             &mut renderer,
@@ -1859,48 +2023,61 @@ impl SeleneState<UdevData> {
                 .map(|(job, window)| (job.nonce, job.path.as_path(), window)),
             record,
             screencopy_job,
+            workspace_slide_px,
+            &self.closing_windows,
         );
         let reschedule = match result {
             Ok((has_rendered, states)) => {
+                if has_rendered {
+                    surface.frame_pending = true;
+                }
                 let dmabuf_feedback = surface.dmabuf_feedback.clone();
                 self.post_repaint(&output, frame_target, dmabuf_feedback, &states);
                 // A clean frame is already on screen. Do not poll the DRM
                 // output at refresh rate when there is no damage; the next
                 // commit/input action calls `request_repaint` explicitly.
-                let _ = has_rendered;
                 false
             }
             Err(err) => {
                 warn!("Error during rendering: {:#?}", err);
                 match err {
-                    SwapBuffersError::AlreadySwapped => false,
-                    SwapBuffersError::TemporaryFailure(err) => match err.downcast_ref::<DrmError>()
-                    {
-                        Some(DrmError::DeviceInactive) => true,
-                        Some(DrmError::Access(DrmAccessError { source, .. })) => {
-                            source.kind() == io::ErrorKind::PermissionDenied
+                    SwapBuffersError::AlreadySwapped => {
+                        surface.frame_pending = true;
+                        surface.repaint_requested_while_pending = true;
+                        false
+                    }
+                    SwapBuffersError::TemporaryFailure(err) => {
+                        surface.frame_pending = false;
+                        match err.downcast_ref::<DrmError>() {
+                            Some(DrmError::DeviceInactive) => true,
+                            Some(DrmError::Access(DrmAccessError { source, .. })) => {
+                                source.kind() == io::ErrorKind::PermissionDenied
+                            }
+                            _ => false,
                         }
-                        _ => false,
-                    },
-                    SwapBuffersError::ContextLost(err) => match err.downcast_ref::<DrmError>() {
-                        Some(DrmError::TestFailed(_)) => {
-                            // reset the complete state, disabling all connectors and planes in case we hit a test failed
-                            // most likely we hit this after a tty switch when a foreign master changed CRTC <-> connector bindings
-                            // and we run in a mismatch
-                            device
-                                .drm_output_manager
-                                .device_mut()
-                                .reset_state()
-                                .expect("failed to reset drm device");
-                            true
+                    }
+                    SwapBuffersError::ContextLost(err) => {
+                        surface.frame_pending = false;
+                        match err.downcast_ref::<DrmError>() {
+                            Some(DrmError::TestFailed(_)) => {
+                                // reset the complete state, disabling all connectors and planes in case we hit a test failed
+                                // most likely we hit this after a tty switch when a foreign master changed CRTC <-> connector bindings
+                                // and we run in a mismatch
+                                device
+                                    .drm_output_manager
+                                    .device_mut()
+                                    .reset_state()
+                                    .expect("failed to reset drm device");
+                                true
+                            }
+                            _ => panic!("Rendering loop lost: {}", err),
                         }
-                        _ => panic!("Rendering loop lost: {}", err),
-                    },
+                    }
                 }
             }
         };
 
-        if reschedule || recording {
+        if reschedule || recording || animations_active {
             let output_refresh = match output.current_mode() {
                 Some(mode) => mode.refresh,
                 None => return,
@@ -1954,6 +2131,8 @@ fn render_surface<'a>(
     preview: Option<(u64, &std::path::Path, &WindowElement)>,
     record: Option<&mut crate::record::Recorder>,
     screencopy: Option<crate::handlers::screencopy::ScreencopyJob>,
+    workspace_slide_px: i32,
+    closing_windows: &[crate::wm::workspace::ClosingWindow],
 ) -> Result<(bool, RenderElementStates), SwapBuffersError> {
     let output_geometry = space.output_geometry(output).unwrap();
     let scale = Scale::from(output.current_scale().fractional_scale());
@@ -2044,6 +2223,8 @@ fn render_surface<'a>(
         ),
         overview,
         region,
+        workspace_slide_px,
+        closing_windows,
         renderer,
     );
 
@@ -2079,11 +2260,28 @@ fn render_surface<'a>(
         }
     }
 
-    let frame_mode = if surface.disable_direct_scanout {
-        FrameFlags::empty()
-    } else {
-        FrameFlags::DEFAULT
-    };
+    let fullscreen = active_fullscreen_window(output, space).is_some();
+    let want_vrr = vrr_should_enable(vrr_policy(), surface.vrr_support, fullscreen);
+    if want_vrr != surface.vrr_enabled {
+        let applied = surface
+            .drm_output
+            .with_compositor(|compositor| compositor.use_vrr(want_vrr));
+        match applied {
+            Ok(()) => {
+                surface.vrr_enabled = want_vrr;
+                info!(output = %output.name(), enabled = want_vrr, "przełączono VRR");
+            }
+            Err(err) => {
+                debug!(output = %output.name(), ?err, "nie udało się przełączyć VRR");
+            }
+        }
+    }
+
+    let frame_mode = frame_flags_for(
+        surface.disable_direct_scanout,
+        surface.disable_hw_cursor,
+        surface.vrr_enabled,
+    );
     let (rendered, states) = surface
         .drm_output
         .render_frame(renderer, &elements, clear_color, frame_mode)
@@ -2096,7 +2294,9 @@ fn render_surface<'a>(
             // queue_frame. Na GPU z syncobj (NVIDIA/AMD/Intel) fence jedzie
             // do KMS i czekanie nie jest potrzebne.
             if render_frame_result.needs_sync() {
-                if let PrimaryPlaneElement::Swapchain(element) = &render_frame_result.primary_element {
+                if let PrimaryPlaneElement::Swapchain(element) =
+                    &render_frame_result.primary_element
+                {
                     if element.sync.wait().is_err() {
                         warn!("przerwano czekanie na fence klatki - pomijam");
                     }
@@ -2125,6 +2325,58 @@ fn render_surface<'a>(
     }
 
     Ok((rendered, states))
+}
+
+/// Polityka VRR (Adaptive Sync / FreeSync / G-Sync):
+/// domyślnie włączane bez modesetu na pełnym ekranie (`SELENE_VRR=off|fullscreen|always`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VrrPolicy {
+    Off,
+    Fullscreen,
+    Always,
+}
+
+fn vrr_policy() -> VrrPolicy {
+    static POLICY: std::sync::OnceLock<VrrPolicy> = std::sync::OnceLock::new();
+    *POLICY.get_or_init(
+        || match std::env::var("SELENE_VRR").ok().as_deref().map(str::trim) {
+            Some("0" | "off" | "OFF" | "false" | "FALSE") => VrrPolicy::Off,
+            Some("1" | "always" | "ALWAYS" | "on" | "ON" | "true" | "TRUE") => VrrPolicy::Always,
+            _ => VrrPolicy::Fullscreen,
+        },
+    )
+}
+
+fn vrr_should_enable(policy: VrrPolicy, support: VrrSupport, fullscreen: bool) -> bool {
+    match policy {
+        VrrPolicy::Off => false,
+        VrrPolicy::Fullscreen => fullscreen && matches!(support, VrrSupport::Supported),
+        VrrPolicy::Always => {
+            matches!(support, VrrSupport::Supported | VrrSupport::RequiresModeset)
+        }
+    }
+}
+
+/// Flagi skanowania płaszczyzn DRM: nawet przy wyłączonym direct scanout
+/// zachowujemy sprzętową płaszczyznę kursora (`ALLOW_CURSOR_PLANE_SCANOUT`),
+/// chyba że wyłączono ją jawnie przez `SELENE_DISABLE_HW_CURSOR=1`.
+fn frame_flags_for(
+    disable_direct_scanout: bool,
+    disable_hw_cursor: bool,
+    vrr_enabled: bool,
+) -> FrameFlags {
+    let mut flags = if disable_direct_scanout {
+        FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+    } else {
+        FrameFlags::DEFAULT
+    };
+    if disable_hw_cursor {
+        flags.remove(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT);
+    }
+    if vrr_enabled {
+        flags.insert(FrameFlags::SKIP_CURSOR_ONLY_UPDATES);
+    }
+    flags
 }
 
 /// Skala UI wyjścia: `SELENE_SCALE` (nadpisanie do testów) → `displays.conf`.
@@ -2165,9 +2417,164 @@ fn gamma_ramp(size: u32, strength: f64) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
     (red, green, blue)
 }
 
+/// Wyznacza pozycje wyjść po zmianie topologii.
+///
+/// Kolejność: zapisana pozycja z Ustawień (`displays.conf`), potem pozycja
+/// zapamiętana przed odłączeniem, a wyjścia bez pozycji lub kolidujące z już
+/// ułożonymi są dokładane poziomo z prawej. Przy jednym monitorze wynikiem
+/// zawsze jest `(0,0)`.
+///
+/// Computes output positions after a topology change without creating overlaps
+/// (mirroring). Saved Settings positions win, then remembered ones; the rest are
+/// appended horizontally; a single output always returns to `(0,0)`.
+fn restored_output_positions(
+    outputs: &[(String, (i32, i32))],
+    saved: &HashMap<String, (i32, i32)>,
+    remembered: &HashMap<String, (i32, i32)>,
+) -> Vec<(i32, i32)> {
+    if outputs.is_empty() {
+        return Vec::new();
+    }
+    if outputs.len() == 1 {
+        return vec![(0, 0)];
+    }
+    let mut result: Vec<Option<(i32, i32)>> = vec![None; outputs.len()];
+    let mut placed: Vec<(i32, i32, i32, i32)> = Vec::new();
+    let mut pending = Vec::new();
+    for (index, (name, (width, height))) in outputs.iter().enumerate() {
+        let desired = saved
+            .get(name)
+            .copied()
+            .or_else(|| remembered.get(name).copied());
+        if let Some((x, y)) = desired {
+            let overlaps = placed.iter().any(|&(px, py, pw, ph)| {
+                x < px + pw && x + width > px && y < py + ph && y + height > py
+            });
+            if !overlaps {
+                result[index] = Some((x, y));
+                placed.push((x, y, *width, *height));
+                continue;
+            }
+        }
+        pending.push((index, *width, *height));
+    }
+    let mut next_x = placed
+        .iter()
+        .map(|&(x, _, width, _)| x + width)
+        .max()
+        .unwrap_or(0);
+    for (index, width, height) in pending {
+        result[index] = Some((next_x, 0));
+        placed.push((next_x, 0, width, height));
+        next_x += width;
+    }
+    result
+        .into_iter()
+        .map(|position| position.unwrap_or((0, 0)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::gamma_ramp;
+    use super::{
+        frame_flags_for, gamma_ramp, restored_output_positions, vrr_should_enable, VrrPolicy,
+    };
+    use smithay::backend::drm::{compositor::FrameFlags, VrrSupport};
+    use std::collections::HashMap;
+
+    #[test]
+    fn hw_cursor_plane_stays_enabled_without_direct_scanout() {
+        let normal = frame_flags_for(false, false, false);
+        assert!(normal.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
+        assert!(normal.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
+
+        let no_ds = frame_flags_for(true, false, false);
+        assert!(no_ds.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
+        assert!(!no_ds.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT));
+
+        let no_cursor = frame_flags_for(false, true, false);
+        assert!(!no_cursor.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
+
+        let vrr = frame_flags_for(false, false, true);
+        assert!(vrr.contains(FrameFlags::SKIP_CURSOR_ONLY_UPDATES));
+    }
+
+    #[test]
+    fn vrr_fullscreen_policy_avoids_modeset_and_desktop_flicker() {
+        assert!(!vrr_should_enable(
+            VrrPolicy::Fullscreen,
+            VrrSupport::Supported,
+            false
+        ));
+        assert!(vrr_should_enable(
+            VrrPolicy::Fullscreen,
+            VrrSupport::Supported,
+            true
+        ));
+        assert!(!vrr_should_enable(
+            VrrPolicy::Fullscreen,
+            VrrSupport::RequiresModeset,
+            true
+        ));
+        assert!(vrr_should_enable(
+            VrrPolicy::Always,
+            VrrSupport::RequiresModeset,
+            false
+        ));
+        assert!(!vrr_should_enable(
+            VrrPolicy::Off,
+            VrrSupport::Supported,
+            true
+        ));
+    }
+
+    #[test]
+    fn restored_layout_keeps_monitors_side_by_side_after_reconnect() {
+        let outputs = vec![
+            ("HDMI-A-1".to_owned(), (1600, 900)),
+            ("DP-1".to_owned(), (1920, 1080)),
+        ];
+        let mut saved = HashMap::new();
+        saved.insert("HDMI-A-1".to_owned(), (1920, 0));
+        saved.insert("DP-1".to_owned(), (0, 0));
+        let remembered = HashMap::new();
+        let positions = restored_output_positions(&outputs, &saved, &remembered);
+        assert_eq!(positions, vec![(1920, 0), (0, 0)]);
+    }
+
+    #[test]
+    fn restored_layout_never_overlaps_or_mirrors() {
+        let outputs = vec![
+            ("A".to_owned(), (1920, 1080)),
+            ("B".to_owned(), (1600, 900)),
+        ];
+        let mut saved = HashMap::new();
+        saved.insert("A".to_owned(), (0, 0));
+        saved.insert("B".to_owned(), (0, 0));
+        let positions = restored_output_positions(&outputs, &saved, &HashMap::new());
+        assert_eq!(positions, vec![(0, 0), (1920, 0)]);
+    }
+
+    #[test]
+    fn restored_layout_uses_remembered_and_single_monitor_origin() {
+        let outputs = vec![
+            ("A".to_owned(), (1920, 1080)),
+            ("B".to_owned(), (1600, 900)),
+        ];
+        let mut remembered = HashMap::new();
+        remembered.insert("A".to_owned(), (0, 0));
+        remembered.insert("B".to_owned(), (1920, 0));
+        let positions = restored_output_positions(&outputs, &HashMap::new(), &remembered);
+        assert_eq!(positions, vec![(0, 0), (1920, 0)]);
+
+        let single = vec![("HDMI-A-1".to_owned(), (1600, 900))];
+        let mut saved = HashMap::new();
+        saved.insert("HDMI-A-1".to_owned(), (1920, 0));
+        assert_eq!(
+            restored_output_positions(&single, &saved, &HashMap::new()),
+            vec![(0, 0)]
+        );
+    }
 
     #[test]
     fn neutral_gamma_is_identity() {

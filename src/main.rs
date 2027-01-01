@@ -16,6 +16,7 @@ mod clipboard;
 mod control;
 mod cursor;
 mod drawing;
+mod global_menu;
 mod handlers;
 mod ipc;
 mod record;

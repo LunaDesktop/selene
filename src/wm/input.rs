@@ -1261,22 +1261,24 @@ impl<BackendData: Backend> SeleneState<BackendData> {
         };
         let layers = layer_map_for_output(&output);
         let local = location - output_geo.loc.to_f64();
-        let Some(layer) = layers
-            .layer_under(WlrLayer::Overlay, local)
-            .or_else(|| layers.layer_under(WlrLayer::Top, local))
-        else {
-            return false;
-        };
-        if layer.namespace() != "luna-shell" {
-            return false;
+        for layer in layers
+            .layers_on(WlrLayer::Overlay)
+            .chain(layers.layers_on(WlrLayer::Top))
+        {
+            if layer.namespace() != "luna-shell" {
+                continue;
+            }
+            let Some(geo) = layers.layer_geometry(layer) else {
+                continue;
+            };
+            if layer
+                .surface_under(local - geo.loc.to_f64(), WindowSurfaceType::ALL)
+                .is_some()
+            {
+                return true;
+            }
         }
-        let layer_loc = layers
-            .layer_geometry(layer)
-            .map(|geometry| geometry.loc)
-            .unwrap_or_default();
-        layer
-            .surface_under(local - layer_loc.to_f64(), WindowSurfaceType::ALL)
-            .is_some()
+        false
     }
 
     fn update_keyboard_focus(&mut self, location: Point<f64, Logical>, serial: Serial) {
@@ -1302,9 +1304,11 @@ impl<BackendData: Backend> SeleneState<BackendData> {
         // popupy panelu (Quick Panel, Wi-Fi, kalendarz…), które mogą nie
         // pokrywać klikniętego fragmentu ekranu.
         let over_shell = self.pointer_over_shell(location);
+        let mut dismissed_launcher = false;
         if self.launcher_open && !over_shell {
             self.launcher_open = false;
             self.panel_popup_open = false;
+            dismissed_launcher = true;
             self.shell_command("launcher-dismiss");
         } else if self.panel_popup_open && !over_shell {
             self.panel_popup_open = false;
@@ -1377,8 +1381,16 @@ impl<BackendData: Backend> SeleneState<BackendData> {
                 {
                     keyboard.set_focus(self, Some(layer.clone().into()), serial);
                     self.focused_window = None;
+                    return;
                 }
             }
+        }
+
+        // Klik na pustą tapetę poza launcherem: zdejmij focus klawiatury z warstwy
+        // `luna-shell`, żeby Wayland wysłał też `wl_keyboard.leave` (podwójna gwarancja
+        // zamknięcia launchera nawet przy wyścigu gniazda).
+        if dismissed_launcher {
+            keyboard.set_focus(self, None, serial);
         }
     }
 

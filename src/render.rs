@@ -16,7 +16,7 @@ use smithay::{
             memory::MemoryRenderBufferRenderElement,
             solid::{SolidColorBuffer, SolidColorRenderElement},
             surface::WaylandSurfaceRenderElement,
-            utils::RescaleRenderElement,
+            utils::{Relocate, RelocateRenderElement, RescaleRenderElement},
             AsRenderElements, Kind, RenderElement, Wrap,
         },
         Color32F, ExportMem, ImportAll, ImportMem, Offscreen, Renderer,
@@ -29,7 +29,10 @@ use smithay::{
 use crate::{
     drawing::{PointerRenderElement, CLEAR_COLOR, CLEAR_COLOR_FULLSCREEN},
     wm::{
-        overview, switcher, FullscreenSurface, OverviewState, WindowElement, WindowRenderElement,
+        overview,
+        rounded::{physical_radius, rounded_shaders, AsGlesRenderer, RoundedSolidElement},
+        switcher, workspace::ClosingWindow, FullscreenSurface, OverviewState, WindowElement,
+        WindowRenderElement,
     },
 };
 
@@ -57,7 +60,7 @@ smithay::backend::renderer::element::render_elements! {
     /// Extra frame elements: cursor, DnD, Luna UI and the wallpaper.
     ///
     /// Dodatkowe elementy klatki: kursor, DnD, UI Luny i tapeta.
-    pub CustomRenderElements<R> where R: ImportAll + ImportMem;
+    pub CustomRenderElements<R> where R: ImportAll + ImportMem + AsGlesRenderer;
     Pointer=PointerRenderElement<R>,
     Surface=WaylandSurfaceRenderElement<R>,
     Wallpaper=MemoryRenderBufferRenderElement<R>,
@@ -66,6 +69,8 @@ smithay::backend::renderer::element::render_elements! {
     ///
     /// Miniatura żywego okna zmniejszona do wnęki podglądu przełącznika.
     ScaledWindow=RescaleRenderElement<WindowRenderElement<R>>,
+    /// Soft rounded fade-out ghost left behind when a window closes or minimizes.
+    ClosingGhost=RoundedSolidElement,
 }
 
 impl<R: Renderer> std::fmt::Debug for CustomRenderElements<R> {
@@ -76,6 +81,7 @@ impl<R: Renderer> std::fmt::Debug for CustomRenderElements<R> {
             Self::Wallpaper(element) => f.debug_tuple("Wallpaper").field(element).finish(),
             Self::Ui(element) => f.debug_tuple("Ui").field(element).finish(),
             Self::ScaledWindow(element) => f.debug_tuple("ScaledWindow").field(element).finish(),
+            Self::ClosingGhost(element) => f.debug_tuple("ClosingGhost").field(element).finish(),
             Self::_GenericCatcher(element) => {
                 f.debug_tuple("_GenericCatcher").field(element).finish()
             }
@@ -87,24 +93,70 @@ smithay::backend::renderer::element::render_elements! {
     /// Everything that goes into a single output frame.
     ///
     /// Wszystko, co trafia do jednej klatki wyjścia.
-    pub OutputRenderElements<R, E> where R: ImportAll + ImportMem;
+    pub OutputRenderElements<R, E> where R: ImportAll + ImportMem + AsGlesRenderer;
     Space=SpaceRenderElements<R, E>,
+    ShiftedSpace=RelocateRenderElement<SpaceRenderElements<R, E>>,
     Window=Wrap<E>,
     Custom=CustomRenderElements<R>,
 }
 
-impl<R: Renderer + ImportAll + ImportMem, E: RenderElement<R> + std::fmt::Debug> std::fmt::Debug
-    for OutputRenderElements<R, E>
+impl<
+        R: Renderer + ImportAll + ImportMem + AsGlesRenderer,
+        E: RenderElement<R> + std::fmt::Debug,
+    > std::fmt::Debug for OutputRenderElements<R, E>
 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Space(element) => f.debug_tuple("Space").field(element).finish(),
+            Self::ShiftedSpace(element) => f.debug_tuple("ShiftedSpace").field(element).finish(),
             Self::Window(element) => f.debug_tuple("Window").field(element).finish(),
             Self::Custom(element) => f.debug_tuple("Custom").field(element).finish(),
             Self::_GenericCatcher(element) => {
                 f.debug_tuple("_GenericCatcher").field(element).finish()
             }
         }
+    }
+}
+
+/// Zwraca okno zajmujące cały ekran wyjścia: jawny `FullscreenSurface` albo
+/// aktywne okno „borderless fullscreen” (bez paska SSD, dokładnie na wymiar
+/// wyjścia – częste w grach DX12/Proton/Steam). Dzięki temu zarówno prawdziwy
+/// fullscreen, jak i borderless korzystają z Direct Scanout i VRR.
+pub fn active_fullscreen_window(
+    output: &Output,
+    space: &Space<WindowElement>,
+) -> Option<WindowElement> {
+    if let Some(window) = output
+        .user_data()
+        .get::<FullscreenSurface>()
+        .and_then(FullscreenSurface::get)
+    {
+        return Some(window);
+    }
+
+    let output_geo = space.output_geometry(output)?;
+    // Nie zasłaniaj warstw nakładkowych (np. ekran blokady, launcher na Overlay).
+    if smithay::desktop::layer_map_for_output(output)
+        .layers_on(smithay::wayland::shell::wlr_layer::Layer::Overlay)
+        .next()
+        .is_some()
+    {
+        return None;
+    }
+    let now = std::time::Instant::now();
+    // Najwyższe (ostatnie w `space.elements()`) okno przypięte do tego wyjścia.
+    let top = space
+        .elements()
+        .rev()
+        .find(|w| space.outputs_for_element(w).contains(output))?;
+    if !top.is_active() || top.decoration_state().is_ssd || top.is_open_animating(now) {
+        return None;
+    }
+    let bbox = space.element_bbox(top)?;
+    if bbox == output_geo {
+        Some(top.clone())
+    } else {
+        None
     }
 }
 
@@ -116,6 +168,7 @@ impl<R: Renderer + ImportAll + ImportMem, E: RenderElement<R> + std::fmt::Debug>
 ///
 /// Buduje listę elementów dla wyjścia. Kursor i DnD są najwyżej, potem UI Luny,
 /// przestrzeń okien, a na samym końcu tapeta. Tutaj dopinamy własne elementy.
+#[allow(clippy::too_many_arguments)]
 pub fn output_elements<R>(
     output: &Output,
     space: &Space<WindowElement>,
@@ -123,13 +176,15 @@ pub fn output_elements<R>(
     ui_elements: impl IntoIterator<Item = CustomRenderElements<R>>,
     overview: Option<&OverviewState>,
     region: Option<&crate::state::RegionSelect>,
+    workspace_slide_px: i32,
+    closing_windows: &[ClosingWindow],
     renderer: &mut R,
 ) -> (
     Vec<OutputRenderElements<R, WindowRenderElement<R>>>,
     Color32F,
 )
 where
-    R: Renderer + ImportAll + ImportMem,
+    R: Renderer + ImportAll + ImportMem + AsGlesRenderer,
     R::TextureId: Clone + Send + 'static,
 {
     // Overview wins over fullscreen: Super+Tab must always show the grid.
@@ -150,12 +205,14 @@ where
         .map(|region| region_overlay(output, space, region))
         .unwrap_or_default();
 
-    if let Some(window) = output
-        .user_data()
-        .get::<FullscreenSurface>()
-        .and_then(|fullscreen| fullscreen.get())
-    {
+    if let Some(window) = active_fullscreen_window(output, space) {
         let scale = output.current_scale().fractional_scale();
+        // Dla okna borderless fullscreen upewnij się, że nie dostanie zaokrąglonych
+        // rogów ani cienia shaderem, aby Direct Scanout mógł zadziałać.
+        let was_maximized = window.is_maximized();
+        if !window.is_maximized_or_fullscreen() {
+            window.set_maximized(true);
+        }
         let window_elements: Vec<WindowRenderElement<R>> = AsRenderElements::<R>::render_elements(
             &window,
             renderer,
@@ -163,6 +220,9 @@ where
             scale.into(),
             1.0,
         );
+        if !was_maximized && !window.is_fullscreen_surface() {
+            window.set_maximized(false);
+        }
 
         let mut elements = custom_elements
             .into_iter()
@@ -190,7 +250,86 @@ where
         1.0,
     )
     .expect("wyjście bez trybu?");
-    elements.extend(space_elements.into_iter().map(OutputRenderElements::Space));
+    if workspace_slide_px != 0 {
+        for elem in space_elements {
+            match elem {
+                SpaceRenderElements::Element(_) => {
+                    elements.push(OutputRenderElements::ShiftedSpace(
+                        RelocateRenderElement::from_element(
+                            elem,
+                            (workspace_slide_px, 0),
+                            Relocate::Relative,
+                        ),
+                    ));
+                }
+                other => elements.push(OutputRenderElements::Space(other)),
+            }
+        }
+    } else {
+        elements.extend(space_elements.into_iter().map(OutputRenderElements::Space));
+    }
+
+    if !closing_windows.is_empty() {
+        let now = std::time::Instant::now();
+        let output_name = output.name();
+        if let Some(output_geo) = space.output_geometry(output) {
+            let scale = smithay::utils::Scale::from(output.current_scale().fractional_scale());
+            let shaders = rounded_shaders(renderer);
+            for ghost in closing_windows {
+                if ghost.output_name != output_name || ghost.is_finished(now) {
+                    continue;
+                }
+                let (win_scale, alpha) = ghost.scale_and_alpha(now);
+                if alpha <= 0.01 {
+                    continue;
+                }
+                let rel_loc = ghost.rect.loc - output_geo.loc;
+                let base_phys: Rectangle<i32, Physical> = Rectangle::new(
+                    rel_loc.to_physical_precise_round(scale),
+                    ghost.rect.size.to_physical_precise_round(scale),
+                );
+                let new_w = ((base_phys.size.w as f64) * win_scale).round().max(1.0) as i32;
+                let new_h = ((base_phys.size.h as f64) * win_scale).round().max(1.0) as i32;
+                let scaled_rect = Rectangle::new(
+                    smithay::utils::Point::from((
+                        base_phys.loc.x + (base_phys.size.w - new_w) / 2,
+                        base_phys.loc.y + (base_phys.size.h - new_h) / 2,
+                    )),
+                    Size::from((new_w, new_h)),
+                );
+                let radius = if ghost.maximized {
+                    0
+                } else {
+                    physical_radius(scale)
+                };
+                let color = Color32F::new(0.16, 0.19, 0.25, 0.28 * alpha);
+                if radius > 0 {
+                    if let Some(ref shaders) = shaders {
+                        elements.push(OutputRenderElements::from(
+                            CustomRenderElements::ClosingGhost(RoundedSolidElement::new(
+                                ghost.id.clone(),
+                                ghost.commit,
+                                scaled_rect,
+                                color,
+                                radius,
+                                shaders.solid.clone(),
+                            )),
+                        ));
+                        continue;
+                    }
+                }
+                elements.push(OutputRenderElements::from(CustomRenderElements::Ui(
+                    SolidColorRenderElement::new(
+                        ghost.id.clone(),
+                        scaled_rect,
+                        ghost.commit,
+                        color,
+                        Kind::Unspecified,
+                    ),
+                )));
+            }
+        }
+    }
 
     // The wallpaper goes last, i.e. at the very bottom of the frame.
     //
@@ -222,7 +361,7 @@ fn overview_elements<R>(
     renderer: &mut R,
 ) -> Vec<OutputRenderElements<R, WindowRenderElement<R>>>
 where
-    R: Renderer + ImportAll + ImportMem,
+    R: Renderer + ImportAll + ImportMem + AsGlesRenderer,
     R::TextureId: Clone + Send + 'static,
 {
     let mut elements = custom_elements
@@ -361,7 +500,7 @@ fn region_overlay<R>(
     region: &crate::state::RegionSelect,
 ) -> Vec<OutputRenderElements<R, WindowRenderElement<R>>>
 where
-    R: Renderer + ImportAll + ImportMem,
+    R: Renderer + ImportAll + ImportMem + AsGlesRenderer,
     R::TextureId: Clone + Send + 'static,
 {
     let Some(area) = space.output_geometry(output) else {
@@ -470,13 +609,15 @@ pub fn render_output<'a, 'd, 'p, R>(
     preview: Option<(u64, &'p std::path::Path, &'p WindowElement)>,
     record: Option<&mut crate::record::Recorder>,
     screencopy: Option<crate::handlers::screencopy::ScreencopyJob>,
+    workspace_slide_px: i32,
+    closing_windows: &[ClosingWindow],
     renderer: &'a mut R,
     framebuffer: &'a mut R::Framebuffer<'_>,
     damage_tracker: &'d mut OutputDamageTracker,
     age: usize,
 ) -> Result<RenderOutputResult<'d>, OutputDamageTrackerError<R::Error>>
 where
-    R: Renderer + ImportAll + ImportMem + ExportMem + Offscreen<GlesTexture>,
+    R: Renderer + ImportAll + ImportMem + ExportMem + Offscreen<GlesTexture> + AsGlesRenderer,
     R::TextureId: Clone + Send + 'static,
 {
     let (elements, clear_color) = output_elements(
@@ -486,6 +627,8 @@ where
         ui_elements,
         overview,
         region,
+        workspace_slide_px,
+        closing_windows,
         renderer,
     );
     if let Some((path, crop)) = screenshot {

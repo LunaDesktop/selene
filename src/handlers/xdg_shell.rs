@@ -66,6 +66,9 @@ impl<BackendData: Backend> XdgShellHandler for SeleneState<BackendData> {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        if let Some(window) = self.window_for_surface(surface.wl_surface()) {
+            self.record_closing_window(&window);
+        }
         self.on_unresponsive_toplevel_destroyed(&surface);
     }
 

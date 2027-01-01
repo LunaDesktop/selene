@@ -581,6 +581,7 @@ fn restore_minimized<BackendData: Backend>(
                 .map_element(minimized.window.clone(), minimized.location, true);
         }
     } else {
+        minimized.window.start_open_animation();
         state
             .space
             .map_element(minimized.window.clone(), minimized.location, true);
@@ -617,6 +618,7 @@ pub fn minimize_window<BackendData: Backend>(
     let Some(location) = location else {
         return;
     };
+    state.record_closing_window(window);
     state.space.unmap_elem(window);
     // A hidden window sends no new frame. Clear any fullscreen marker and ask
     // every output to repaint so the desktop reappears immediately (DRM only

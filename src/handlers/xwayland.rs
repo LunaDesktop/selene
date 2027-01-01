@@ -414,6 +414,9 @@ impl<BackendData: Backend + 'static> XwmHandler for SeleneState<BackendData> {
 
     fn unmapped_window(&mut self, _xwm: XwmId, surface: X11Surface) {
         if let Some(element) = x11_element(self, &surface) {
+            if !surface.is_override_redirect() {
+                self.record_closing_window(&element);
+            }
             self.space.unmap_elem(&element);
             if self.focused_window == element.id() {
                 if let Some(keyboard) = self.seat.get_keyboard() {
@@ -434,6 +437,9 @@ impl<BackendData: Backend + 'static> XwmHandler for SeleneState<BackendData> {
 
     fn destroyed_window(&mut self, _xwm: XwmId, surface: X11Surface) {
         if let Some(element) = x11_element(self, &surface) {
+            if !surface.is_override_redirect() {
+                self.record_closing_window(&element);
+            }
             if let Some(id) = element.id() {
                 if self.focused_window == Some(id) {
                     if let Some(keyboard) = self.seat.get_keyboard() {

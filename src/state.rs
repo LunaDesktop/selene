@@ -175,22 +175,75 @@ impl Default for SeleneConfig {
     }
 }
 
+/// First non-empty environment variable from the list.
+fn env_nonempty(name: &str) -> Option<String> {
+    env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// Keyboard layout from `/etc/default/keyboard` (written by the installer).
+///
+/// Układ klawiatury z `/etc/default/keyboard` (zapisuje instalator).
+fn system_keyboard() -> (Option<String>, Option<String>, Option<String>) {
+    let mut layout = None;
+    let mut variant = None;
+    let mut options = None;
+    let Ok(text) = std::fs::read_to_string("/etc/default/keyboard") else {
+        return (layout, variant, options);
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim()
+            .to_owned();
+        if value.is_empty() {
+            continue;
+        }
+        match key.trim() {
+            "XKBLAYOUT" => layout = Some(value),
+            "XKBVARIANT" => variant = Some(value),
+            "XKBOPTIONS" => options = Some(value),
+            _ => {}
+        }
+    }
+    (layout, variant, options)
+}
+
 impl SeleneConfig {
     pub fn from_env() -> Self {
         let mut config = Self::default();
+        let (sys_layout, sys_variant, sys_options) = system_keyboard();
 
-        if let Ok(layout) = env::var("SELENE_KEYBOARD_LAYOUT") {
-            if !layout.trim().is_empty() {
-                config.keyboard.layout = layout;
-            }
+        // Kolejność: SELENE_KEYBOARD_* → XKB_DEFAULT_* (środowisko) →
+        // /etc/default/keyboard (instalator) → domyślny „pl”.
+        if let Some(layout) = env_nonempty("SELENE_KEYBOARD_LAYOUT")
+            .or_else(|| env_nonempty("XKB_DEFAULT_LAYOUT"))
+            .or(sys_layout)
+        {
+            config.keyboard.layout = layout;
         }
-        if let Ok(variant) = env::var("SELENE_KEYBOARD_VARIANT") {
+        if let Some(variant) = env_nonempty("SELENE_KEYBOARD_VARIANT")
+            .or_else(|| env_nonempty("XKB_DEFAULT_VARIANT"))
+            .or(sys_variant)
+        {
             config.keyboard.variant = variant;
         }
-        if let Ok(options) = env::var("SELENE_KEYBOARD_OPTIONS") {
-            if !options.trim().is_empty() {
-                config.keyboard.options = Some(options);
-            }
+        if let Some(options) = env_nonempty("SELENE_KEYBOARD_OPTIONS")
+            .or_else(|| env_nonempty("XKB_DEFAULT_OPTIONS"))
+            .or(sys_options)
+        {
+            config.keyboard.options = Some(options);
         }
         if let Ok(terminal) = env::var("SELENE_TERMINAL") {
             if !terminal.trim().is_empty() {
@@ -460,6 +513,10 @@ pub struct SeleneState<BackendData: Backend + 'static> {
     /// Bieżący układ przestrzeni roboczych.
     pub workspace_layout: WorkspaceLayout,
     pub current_workspace: usize,
+    /// Active workspace-switch slide transition, if any.
+    pub workspace_transition: Option<crate::wm::workspace::WorkspaceTransition>,
+    /// Short scale-down + fade-out ghosts of recently closed or minimized windows.
+    pub closing_windows: Vec<crate::wm::workspace::ClosingWindow>,
     /// IPC socket path, removed when the compositor shuts down.
     /// Ścieżka gniazda IPC; usuwana przy zamknięciu kompozytora.
     pub ipc_path: Option<PathBuf>,
@@ -467,6 +524,10 @@ pub struct SeleneState<BackendData: Backend + 'static> {
     ///
     /// Zgodnościowe gniazdo sterowania Luny, używane przez Ustawienia.
     pub control_path: Option<PathBuf>,
+    /// Global Menu IPC broker (`luna-menu`) routing app menus to `luna-shell`.
+    pub global_menu: crate::global_menu::GlobalMenuBroker,
+    /// Path of the `luna-menu` Unix socket (cleaned up on drop).
+    pub global_menu_path: Option<PathBuf>,
     /// Open window overview, if any.
     ///
     /// Otwarty podgląd okien, jeśli jest aktywny.
@@ -643,6 +704,7 @@ impl<BackendData: Backend + 'static> SeleneState<BackendData> {
             warn!(?err, "nie można uruchomić IPC Selene");
         }
         let control_path = crate::control::start(&handle);
+        let global_menu_path = crate::global_menu::start(&handle);
         let workspace_layout = WorkspaceLayout::load();
 
         let state = SeleneState {
@@ -700,8 +762,12 @@ impl<BackendData: Backend + 'static> SeleneState<BackendData> {
             pending_initial_placement: HashMap::new(),
             workspace_layout,
             current_workspace: 0,
+            workspace_transition: None,
+            closing_windows: Vec::new(),
             ipc_path,
             control_path,
+            global_menu: crate::global_menu::GlobalMenuBroker::new(),
+            global_menu_path,
             overview: None,
             screenshot_jobs: Vec::new(),
             recording: None,
@@ -974,6 +1040,68 @@ impl<BackendData: Backend + 'static> SeleneState<BackendData> {
         }
     }
 
+    /// Captures a short scale-down + fade-out ghost for a window that is closing
+    /// or minimizing, gated by `SELENE_ANIMATIONS`.
+    pub fn record_closing_window(&mut self, window: &WindowElement) {
+        if !crate::wm::workspace::animations_enabled() {
+            return;
+        }
+        let Some(rect) = self.space.element_bbox(window) else {
+            return;
+        };
+        if rect.size.w < 32 || rect.size.h < 32 {
+            return;
+        }
+        let Some(output) = self
+            .space
+            .outputs_for_element(window)
+            .into_iter()
+            .next()
+        else {
+            return;
+        };
+        let maximized = window
+            .0
+            .toplevel()
+            .map(|t| {
+                let st = t.current_state().states;
+                st.contains(smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State::Maximized)
+                    || st.contains(smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State::Fullscreen)
+            })
+            .unwrap_or(false);
+        self.closing_windows.push(crate::wm::workspace::ClosingWindow::new(
+            output.name(),
+            rect,
+            maximized,
+            std::time::Instant::now(),
+        ));
+        self.backend_data.request_repaint(&output);
+    }
+
+    /// Drops closing-window animations that have finished and bumps commit
+    /// counters on active ones so `OutputDamageTracker` redraws every frame.
+    pub fn prune_closing_windows(&mut self, now: std::time::Instant) {
+        self.closing_windows.retain_mut(|ghost| {
+            if ghost.is_finished(now) {
+                false
+            } else {
+                ghost.commit.increment();
+                true
+            }
+        });
+    }
+
+    /// Whether any compositor transition (workspace slide, window open, window close)
+    /// is currently active and needs frame-rate redraws.
+    pub fn has_active_animations(&self, now: std::time::Instant) -> bool {
+        if self.workspace_transition.is_some() || !self.closing_windows.is_empty() {
+            return true;
+        }
+        self.space
+            .elements()
+            .any(|window| window.is_open_animating(now))
+    }
+
     /// Finds a live window by its application id and (single-line) title.
     ///
     /// Tytuły i identyfikatory są sprowadzone do jednej linii, bo gniazdo
@@ -1020,6 +1148,11 @@ impl<BackendData: Backend + 'static> SeleneState<BackendData> {
 
     pub fn focused_window(&self) -> Option<WindowElement> {
         self.focused_window.and_then(|id| self.window_by_id(id))
+    }
+
+    /// Synchronizes the Global Menu broker with the currently active window.
+    pub fn sync_global_menu(&mut self) {
+        crate::global_menu::sync_active(self);
     }
 
     /// Registers a new window and assigns it a stable IPC id.
@@ -1309,6 +1442,9 @@ impl<BackendData: Backend + 'static> Drop for SeleneState<BackendData> {
             let _ = std::fs::remove_file(path);
         }
         if let Some(path) = self.control_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Some(path) = self.global_menu_path.take() {
             let _ = std::fs::remove_file(path);
         }
         if let Some(runtime) = marker_dir() {

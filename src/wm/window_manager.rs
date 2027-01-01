@@ -459,6 +459,7 @@ pub fn place_new_window<B: Backend + 'static>(
     }
 
     let location = centered_location(work_area, size, cascade_offset(state, None));
+    window.arm_open_animation();
     state.space.map_element(window, location, activate);
 }
 
@@ -615,6 +616,7 @@ pub fn focus_window<B: Backend + 'static>(
     for output in &outputs {
         state.backend_data.request_repaint(output);
     }
+    state.sync_global_menu();
     debug!(window = ?window.id(), "focus");
 }
 

@@ -75,9 +75,15 @@ impl Cursor {
         true
     }
 
-    pub fn get_image(&self, scale: u32, time: Duration) -> Image {
+    /// Returns `(frame_index, &Image)` without cloning the 16 KiB RGBA pixel buffer every frame.
+    pub fn get_image_ref(&self, scale: u32, time: Duration) -> (usize, &Image) {
         let size = self.size * scale;
-        frame(time.as_millis() as u32, size, &self.icons)
+        frame_ref(time.as_millis() as u32, size, &self.icons)
+    }
+
+    #[allow(dead_code)]
+    pub fn get_image(&self, scale: u32, time: Duration) -> Image {
+        self.get_image_ref(scale, time).1.clone()
     }
 }
 
@@ -86,28 +92,28 @@ fn file_stamp(path: Option<&std::path::Path>) -> Option<SystemTime> {
         .and_then(|meta| meta.modified().ok())
 }
 
-fn nearest_images(size: u32, images: &[Image]) -> impl Iterator<Item = &Image> {
+fn nearest_indexed(size: u32, images: &[Image]) -> impl Iterator<Item = (usize, &Image)> {
     // Follow the nominal size of the cursor to choose the nearest
     let nearest_image = images
         .iter()
         .min_by_key(|image| (size as i32 - image.size as i32).abs())
         .unwrap();
 
-    images.iter().filter(move |image| {
+    images.iter().enumerate().filter(move |(_, image)| {
         image.width == nearest_image.width && image.height == nearest_image.height
     })
 }
 
-fn frame(mut millis: u32, size: u32, images: &[Image]) -> Image {
-    let total = nearest_images(size, images).fold(0, |acc, image| acc + image.delay);
+fn frame_ref(mut millis: u32, size: u32, images: &[Image]) -> (usize, &Image) {
+    let total = nearest_indexed(size, images).fold(0, |acc, (_, image)| acc + image.delay);
     if total == 0 {
-        return nearest_images(size, images).next().unwrap().clone();
+        return nearest_indexed(size, images).next().unwrap();
     }
     millis %= total;
 
-    for img in nearest_images(size, images) {
+    for (idx, img) in nearest_indexed(size, images) {
         if millis < img.delay {
-            return img.clone();
+            return (idx, img);
         }
         millis -= img.delay;
     }

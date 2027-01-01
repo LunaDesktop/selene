@@ -8,13 +8,140 @@
 //! nazw. Selene trzyma jedną `Space`, a okna z innych przestrzeni po prostu
 //! zdejmuje z mapy i pamięta ich pozycję.
 
-use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER};
+use std::{
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
+
+use smithay::{
+    backend::renderer::{element::Id, utils::CommitCounter},
+    utils::{Logical, Point, Rectangle, SERIAL_COUNTER},
+};
 
 use crate::{
     handlers::workspace as protocol,
     state::{Backend, SeleneState},
     wm::{window_manager, WindowElement, WindowId},
 };
+
+/// Duration of the window open/close scale + alpha transition.
+pub const WINDOW_ANIM_DURATION: Duration = Duration::from_millis(140);
+
+/// Minimum scale factor for window open/close transitions (`0.94 -> 1.0`).
+pub const WINDOW_ANIM_MIN_SCALE: f64 = 0.94;
+
+/// Short scale-down + fade-out ghost left behind when a window closes or minimizes.
+#[derive(Debug, Clone)]
+pub struct ClosingWindow {
+    pub id: Id,
+    pub commit: CommitCounter,
+    pub output_name: String,
+    /// Outer visual rectangle in logical space coordinates.
+    pub rect: Rectangle<i32, Logical>,
+    pub maximized: bool,
+    pub started: Instant,
+}
+
+impl ClosingWindow {
+    pub fn new(
+        output_name: String,
+        rect: Rectangle<i32, Logical>,
+        maximized: bool,
+        started: Instant,
+    ) -> Self {
+        Self {
+            id: Id::new(),
+            commit: CommitCounter::default(),
+            output_name,
+            rect,
+            maximized,
+            started,
+        }
+    }
+
+    pub fn progress(&self, now: Instant) -> f64 {
+        let dur = WINDOW_ANIM_DURATION.as_secs_f64().max(1e-6);
+        (now.saturating_duration_since(self.started).as_secs_f64() / dur).clamp(0.0, 1.0)
+    }
+
+    pub fn is_finished(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started) >= WINDOW_ANIM_DURATION
+    }
+
+    /// Returns `(scale, alpha)` going from `(1.0, 1.0)` down to `(0.94, 0.0)`.
+    pub fn scale_and_alpha(&self, now: Instant) -> (f64, f32) {
+        let t = self.progress(now);
+        let eased = 1.0 - (1.0 - t).powi(3);
+        let scale = 1.0 - (1.0 - WINDOW_ANIM_MIN_SCALE) * eased;
+        let alpha = (1.0 - eased).clamp(0.0, 1.0) as f32;
+        (scale, alpha)
+    }
+}
+
+/// Drops finished closing-window ghosts and bumps commit counters on active ones.
+pub fn prune_closing_windows(ghosts: &mut Vec<ClosingWindow>, now: Instant) {
+    ghosts.retain_mut(|ghost| {
+        if ghost.is_finished(now) {
+            false
+        } else {
+            ghost.commit.increment();
+            true
+        }
+    });
+}
+
+/// Duration of the smooth horizontal slide when switching workspaces.
+const WORKSPACE_TRANSITION_DURATION: Duration = Duration::from_millis(180);
+
+/// Whether compositor animations are enabled (`SELENE_ANIMATIONS=0` disables).
+pub fn animations_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SELENE_ANIMATIONS")
+            .ok()
+            .map(|v| !matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"))
+            .unwrap_or(true)
+    })
+}
+
+/// Smooth ease-out cubic horizontal slide when switching workspaces.
+#[derive(Debug, Clone, Copy)]
+pub struct WorkspaceTransition {
+    pub started: Instant,
+    pub duration: Duration,
+    /// `+1.0` = sliding in from the right (higher workspace index), `-1.0` = from the left.
+    pub direction: f64,
+}
+
+impl WorkspaceTransition {
+    pub fn new(started: Instant, direction: f64) -> Self {
+        Self {
+            started,
+            duration: WORKSPACE_TRANSITION_DURATION,
+            direction: if direction >= 0.0 { 1.0 } else { -1.0 },
+        }
+    }
+
+    pub fn progress(&self, now: Instant) -> f64 {
+        let dur = self.duration.as_secs_f64().max(1e-6);
+        (now.saturating_duration_since(self.started).as_secs_f64() / dur).clamp(0.0, 1.0)
+    }
+
+    pub fn is_finished(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started) >= self.duration
+    }
+
+    /// Horizontal offset in physical pixels for incoming windows (`0` once finished).
+    pub fn offset_px(&self, now: Instant, output_width: i32) -> i32 {
+        let t = self.progress(now);
+        if t >= 1.0 {
+            return 0;
+        }
+        let eased = 1.0 - (1.0 - t).powi(3);
+        let travel = (f64::from(output_width.max(1)) * 0.14).clamp(64.0, 260.0);
+        (self.direction * travel * (1.0 - eased)).round() as i32
+    }
+}
 
 /// A screen hot corner that performs an action when the pointer enters it.
 ///
@@ -169,7 +296,12 @@ pub fn switch_workspace<B: Backend + 'static>(state: &mut SeleneState<B>, target
     if target >= state.workspace_layout.count() || target == state.current_workspace {
         return;
     }
+    let prev = state.current_workspace;
     state.current_workspace = target;
+    if animations_enabled() {
+        let dir = if target > prev { 1.0 } else { -1.0 };
+        state.workspace_transition = Some(WorkspaceTransition::new(Instant::now(), dir));
+    }
     apply_current(state);
     protocol::broadcast_states(state);
     state
@@ -361,5 +493,39 @@ mod tests {
             hot_corner(shifted, (1921, 1).into(), CORNER_ARM),
             Some(HotCorner::Overview)
         );
+    }
+
+    #[test]
+    fn workspace_transition_eases_smoothly_to_zero() {
+        let t0 = Instant::now();
+        let tr = WorkspaceTransition::new(t0, 1.0);
+        let start = tr.offset_px(t0, 1920);
+        let mid = tr.offset_px(t0 + Duration::from_millis(90), 1920);
+        let end = tr.offset_px(t0 + Duration::from_millis(200), 1920);
+        assert!(start > 100);
+        assert!(mid > 0 && mid < start / 2);
+        assert_eq!(end, 0);
+        assert!(tr.is_finished(t0 + Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn closing_window_scales_down_and_fades_out() {
+        let t0 = Instant::now();
+        let ghost = ClosingWindow::new(
+            "HDMI-A-1".into(),
+            Rectangle::new((100, 80).into(), Size::from((800, 600))),
+            false,
+            t0,
+        );
+        let (s0, a0) = ghost.scale_and_alpha(t0);
+        assert!((s0 - 1.0).abs() < 1e-6);
+        assert!((a0 - 1.0).abs() < 1e-6);
+        let (sm, am) = ghost.scale_and_alpha(t0 + Duration::from_millis(70));
+        assert!(sm > WINDOW_ANIM_MIN_SCALE && sm < 1.0);
+        assert!(am > 0.0 && am < 1.0);
+        let (s1, a1) = ghost.scale_and_alpha(t0 + Duration::from_millis(160));
+        assert!((s1 - WINDOW_ANIM_MIN_SCALE).abs() < 1e-6);
+        assert!(a1 <= 1e-6);
+        assert!(ghost.is_finished(t0 + Duration::from_millis(160)));
     }
 }

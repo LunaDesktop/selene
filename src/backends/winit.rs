@@ -4,7 +4,7 @@
 
 use std::{
     sync::{atomic::Ordering, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(feature = "egl")]
@@ -301,6 +301,7 @@ pub fn run_winit(config: SeleneConfig) -> Result<(), Box<dyn std::error::Error>>
         }
 
         // drawing logic
+        let mut rendered_frame = false;
         {
             let now = state.clock.now();
             let frame_target = now
@@ -464,6 +465,19 @@ pub fn run_winit(config: SeleneConfig) -> Result<(), Box<dyn std::error::Error>>
                 #[cfg(feature = "debug")]
                 elements.push(CustomRenderElements::Fps(fps_element.clone()));
 
+                let now_instant = Instant::now();
+                crate::wm::workspace::prune_closing_windows(&mut state.closing_windows, now_instant);
+                let output_width_px = output.current_mode().map(|m| m.size.w).unwrap_or(1920);
+                let workspace_slide_px = if let Some(tr) = state.workspace_transition {
+                    let offset = tr.offset_px(now_instant, output_width_px);
+                    if tr.is_finished(now_instant) {
+                        state.workspace_transition = None;
+                    }
+                    offset
+                } else {
+                    0
+                };
+
                 let res = render_output(
                     &output,
                     space,
@@ -487,6 +501,8 @@ pub fn run_winit(config: SeleneConfig) -> Result<(), Box<dyn std::error::Error>>
                         .map(|(job, window)| (job.nonce, job.path.as_path(), window)),
                     record,
                     screencopy_job,
+                    workspace_slide_px,
+                    &state.closing_windows,
                     renderer,
                     &mut fb,
                     damage_tracker,
@@ -509,6 +525,7 @@ pub fn run_winit(config: SeleneConfig) -> Result<(), Box<dyn std::error::Error>>
             match render_res {
                 Ok(render_output_result) => {
                     let has_rendered = render_output_result.damage.is_some();
+                    rendered_frame = has_rendered;
                     if let Some(damage) = render_output_result.damage {
                         if let Err(err) = backend.submit(Some(damage)) {
                             warn!("Failed to submit buffer: {}", err);
@@ -588,20 +605,30 @@ pub fn run_winit(config: SeleneConfig) -> Result<(), Box<dyn std::error::Error>>
         //
         // Nagrywanie potrzebuje stałego strumienia klatek, nawet gdy nic się nie
         // zmienia; prośba o redraw nie pozwala pętli zasnąć.
-        if state
+        let recording = state
             .recording
             .as_ref()
-            .is_some_and(|recorder| recorder.output == output.name())
-        {
+            .is_some_and(|recorder| recorder.output == output.name());
+        let animations_active = state.has_active_animations(Instant::now());
+        if recording || animations_active {
             state.backend_data.backend.window().request_redraw();
         }
 
-        let result = event_loop.dispatch(Some(Duration::from_millis(1)), &mut state);
+        // Adaptacyjny timeout: 4 ms w trakcie aktywnego rysowania/nagrywania/animacji,
+        // 16 ms w spoczynku (zdarzenia klientów Wayland i IPC i tak budzą
+        // `epoll_wait` natychmiast, bez kręcenia pętli z częstotliwością 1000 Hz).
+        let dispatch_timeout = if rendered_frame || recording || animations_active {
+            Duration::from_millis(4)
+        } else {
+            Duration::from_millis(16)
+        };
+        let result = event_loop.dispatch(Some(dispatch_timeout), &mut state);
         if result.is_err() {
             state.running.store(false, Ordering::SeqCst);
         } else {
             state.space.refresh();
             state.foreign_toplevel.cleanup(&state.space);
+            state.sync_global_menu();
             state.popups.cleanup();
             if let Err(err) = display_handle.flush_clients() {
                 tracing::warn!(?err, "nie można opróżnić buforów klientów");
