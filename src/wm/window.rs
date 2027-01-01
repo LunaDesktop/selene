@@ -917,20 +917,17 @@ where
             location.y += (scale.y * f64::from(HEADER_BAR_HEIGHT)) as i32;
         }
 
-        // Dla okien pełnoekranowych oznaczamy powierzchnię jako `ScanoutCandidate`,
-        // żeby `DrmCompositor` mógł użyć Direct Scanout (0 dodatkowych kopii GPU).
-        let surface_kind = if is_fullscreen && radius == 0 && anim_scale.is_none() {
-            Kind::ScanoutCandidate
-        } else {
-            Kind::Unspecified
-        };
+        // Dla okien pełnoekranowych (Wayland i XWayland) `radius == 0`, więc
+        // trafiają tu czyste `WaylandSurfaceRenderElement` bez shaderów rogów
+        // ani cienia – dzięki temu `DrmCompositor` uruchamia Direct Scanout.
+        let _ = is_fullscreen;
         let content = render_elements_from_surface_tree::<R, WaylandSurfaceRenderElement<R>>(
             renderer,
             root,
             location,
             scale,
             eff_alpha,
-            surface_kind,
+            Kind::Unspecified,
         );
         elements.extend(content.into_iter().map(|element| {
             if radius > 0 {
